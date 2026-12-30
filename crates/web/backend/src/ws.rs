@@ -1,7 +1,4 @@
 use crate::auth::require_admin;
-use crate::trading::display::pretty_fix;
-use crate::trading::fix::{build_new_order_single, build_order_cancel_request};
-use crate::trading::{order_idempotency_key, order_request_hash};
 use crate::server::{Services, Metrics};
 use crate::dto::ws::{BrowserCommand, WsParams, WsEvent};
 use crate::state::BusEvent;
@@ -15,7 +12,6 @@ use axum::{
     response::IntoResponse,
 };
 use futures::{sink::SinkExt, stream::StreamExt};
-use players::players::PendingOrder;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -537,412 +533,25 @@ async fn handle_browser_message(
             sender,
             target,
         } => {
-            let order_start_time = std::time::Instant::now();
-
-            let sender_id = sender
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("BROWSER"))
-                .unwrap_or_else(|| username.to_string());
-            let target_id = target
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "SERVER1".into());
             // Reject unknown sides before anything else: the BUY/SELL balance checks
-            // below only recognise "1" and "2", so any other value would skip both.
+            // in `submit` only recognise "1" and "2", so any other value would skip both.
             if !is_valid_order_side(&side) {
                 state
                     .bus
                     .publish(invalid_side_rejection(&clord_id, &side, username));
                 return;
             }
-            let symbol = normalize_symbol(&symbol);
-            if !state.supported_symbols.contains(&symbol) {
-                let event = WsEvent::FixMessage {
-                    label: format!("REJECTED ✕ [{}]", clord_id),
-                    body: format!("Unsupported symbol '{}'.", symbol),
-                    tag: "err".into(),
-                    recipient: Some(username.to_string()),
-                };
-                state.bus.publish(event);
-                return;
-            }
-
-            let idempotency_key = order_idempotency_key(&sender_id, &clord_id);
-            let request_hash = order_request_hash(
-                &sender_id, &clord_id, &symbol, &side, qty, price, &target_id,
-            );
-
-            match db::claim_idempotency_key(
-                &state.market_db_pool,
-                &idempotency_key,
-                Some(request_hash.as_str()),
-            )
-            .await
-            {
-                Ok(db::IdempotencyClaim::Inserted) => {}
-                Ok(db::IdempotencyClaim::Existing(record)) => {
-                    if record.request_hash.as_deref() == Some(request_hash.as_str())
-                        || record.request_hash.is_none()
-                    {
-                        match record.status.as_str() {
-                            "processing" => {
-                                state.bus.publish(WsEvent::FixMessage {
-                                    label: format!("IN PROGRESS [{}]", clord_id),
-                                    body: "Order is already being processed.".into(),
-                                    tag: "info".into(),
-                                    recipient: Some(username.to_string()),
-                                });
-                            }
-                            "completed" | "failed" => {
-                                if let Some(response) = record.response {
-                                    match serde_json::from_value::<WsEvent>(response) {
-                                        Ok(event) => {
-                                            state.bus.publish(event);
-                                        }
-                                        Err(e) => {
-                                            tracing::error!(
-                                                "[{}] Failed to replay idempotent response for '{}': {}",
-                                                market_name(),
-                                                clord_id,
-                                                e
-                                            );
-                                            state.bus.publish(WsEvent::FixMessage {
-                                                label: "ERROR".into(),
-                                                body: "Stored idempotent response is invalid."
-                                                    .into(),
-                                                tag: "err".into(),
-                                                recipient: Some(username.to_string()),
-                                            });
-                                        }
-                                    }
-                                } else {
-                                    state.bus.publish(WsEvent::FixMessage {
-                                        label: "ERROR".into(),
-                                        body: "Idempotent response is missing.".into(),
-                                        tag: "err".into(),
-                                        recipient: Some(username.to_string()),
-                                    });
-                                }
-                            }
-                            other => {
-                                tracing::warn!(
-                                    "[{}] Unknown idempotency status '{}' for key '{}'",
-                                    market_name(),
-                                    other,
-                                    idempotency_key
-                                );
-                                state.bus.publish(WsEvent::FixMessage {
-                                    label: "ERROR".into(),
-                                    body: "Order idempotency state is invalid.".into(),
-                                    tag: "err".into(),
-                                    recipient: Some(username.to_string()),
-                                });
-                            }
-                        }
-                        return;
-                    }
-
-                    tracing::warn!(
-                        "[{}] Idempotency key '{}' reused with different request hash",
-                        market_name(),
-                        idempotency_key
-                    );
-                    let event = WsEvent::FixMessage {
-                        label: format!("REJECTED ✕ [{}]", clord_id),
-                        body: "Idempotency key reused with a different order payload.".into(),
-                        tag: "err".into(),
-                        recipient: Some(username.to_string()),
-                    };
-                    let response = serde_json::to_value(&event).unwrap();
-                    if let Err(e) = db::update_idempotency_key_response(
-                        &state.market_db_pool,
-                        &idempotency_key,
-                        "failed",
-                        response,
-                    )
-                    .await
-                    {
-                        tracing::error!(
-                            "[{}] Failed to persist idempotency mismatch response: {}",
-                            market_name(),
-                            e
-                        );
-                    }
-                    state.bus.publish(event);
-                    return;
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "[{}] Failed to claim idempotency key for '{}': {}",
-                        market_name(),
-                        clord_id,
-                        e
-                    );
-                    state.bus.publish(WsEvent::FixMessage {
-                        label: "ERROR".into(),
-                        body: "Unable to reserve idempotency key.".into(),
-                        tag: "err".into(),
-                        recipient: Some(username.to_string()),
-                    });
-                    return;
-                }
-            }
-
-            tracing::info!(
-                "[{}] Browser order: {} {} {} @ {}",
-                market_name(),
-                if side == "1" { "BUY" } else { "SELL" },
-                qty as u32,
+            // The only place a browser command becomes an order.
+            let order = crate::trading::NewOrder {
+                clord_id,
                 symbol,
-                price
-            );
-
-            // Fetch player state once for validation
-            let player_state = state
-                .player_client
-                .lock()
-                .await
-                .get_player_state(username)
-                .await;
-
-            if side == "1" {
-                let required_notional = qty * price;
-                if required_notional.is_finite() && required_notional > 0.0 {
-                    if let Some(player) = &player_state {
-                        let reserved_notional: f64 = player
-                            .pending_orders
-                            .iter()
-                            .filter(|order| order.side == "1")
-                            .map(|order| order.qty * order.price)
-                            .sum();
-
-                        let available_tokens = player.tokens - reserved_notional;
-                        if available_tokens + 1e-9 < required_notional {
-                            let event = WsEvent::FixMessage {
-                                label: format!("REJECTED ✕ [{}]", clord_id),
-                                body: format!(
-                                    "Insufficient tokens for BUY order: required {:.2}, available {:.2}.",
-                                    required_notional,
-                                    available_tokens.max(0.0)
-                                ),
-                                tag: "err".into(),
-                                recipient: Some(username.to_string()),
-                            };
-                            let response = serde_json::to_value(&event).unwrap();
-                            if let Err(e) = db::update_idempotency_key_response(
-                                &state.market_db_pool,
-                                &idempotency_key,
-                                "failed",
-                                response,
-                            )
-                            .await
-                            {
-                                tracing::error!(
-                                    "[{}] Failed to persist BUY rejection response: {}",
-                                    market_name(),
-                                    e
-                                );
-                            }
-                            state.bus.publish(event);
-                            return;
-                        }
-                    }
-                }
-            } else if side == "2" {
-                if qty.is_finite() && qty > 0.0 {
-                    if !is_admin {
-                        if let Some(player) = &player_state {
-                            let normalized_symbol = symbol.to_uppercase();
-                            let owned_qty = player
-                                .holdings
-                                .get(&normalized_symbol)
-                                .map(|holding| holding.quantity)
-                                .unwrap_or(0.0);
-                            let reserved_sell_qty: f64 = player
-                                .pending_orders
-                                .iter()
-                                .filter(|order| {
-                                    order.side == "2"
-                                        && order.symbol.eq_ignore_ascii_case(&normalized_symbol)
-                                })
-                                .map(|order| order.qty)
-                                .sum();
-
-                            let available_qty = (owned_qty - reserved_sell_qty).max(0.0);
-                            if available_qty + 1e-9 < qty {
-                                let event = WsEvent::FixMessage {
-                                    label: format!("REJECTED ✕ [{}]", clord_id),
-                                    body: format!(
-                                        "Insufficient equity inventory for SELL {}: required {:.0}, available {:.0}.",
-                                        normalized_symbol, qty, available_qty
-                                    ),
-                                    tag: "err".into(),
-                                    recipient: Some(username.to_string()),
-                                };
-                                let response = serde_json::to_value(&event).unwrap();
-                                if let Err(e) = db::update_idempotency_key_response(
-                                    &state.market_db_pool,
-                                    &idempotency_key,
-                                    "failed",
-                                    response,
-                                )
-                                .await
-                                {
-                                    tracing::error!(
-                                        "[{}] Failed to persist SELL rejection response: {}",
-                                        market_name(),
-                                        e
-                                    );
-                                }
-                                state.bus.publish(event);
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Record the order in the player's pending list.
-            // Token balance is updated only on transaction (execution reports).
-            let pending_order_added = {
-                let mut client = state.player_client.lock().await;
-                client
-                    .add_pending_order(
-                        username,
-                        PendingOrder {
-                            cl_ord_id: clord_id.clone(),
-                            symbol: symbol.clone(),
-                            side: side.clone(),
-                            qty,
-                            price,
-                        },
-                    )
-                    .await
-            };
-
-            if !pending_order_added {
-                let event = WsEvent::FixMessage {
-                    label: format!("REJECTED ✕ [{}]", clord_id),
-                    body: "Unable to record pending order.".into(),
-                    tag: "err".into(),
-                    recipient: Some(username.to_string()),
-                };
-                let response = serde_json::to_value(&event).unwrap();
-                if let Err(e) = db::update_idempotency_key_response(
-                    &state.market_db_pool,
-                    &idempotency_key,
-                    "failed",
-                    response,
-                )
-                .await
-                {
-                    tracing::error!(
-                        "[{}] Failed to persist pending-order rejection response: {}",
-                        market_name(),
-                        e
-                    );
-                }
-                state.bus.publish(event);
-                return;
-            }
-
-            {
-                let mut keys = state.trading.idempotency_keys().lock().unwrap();
-                keys.insert(clord_id.clone(), idempotency_key.clone());
-            }
-
-            // Track the order event for metrics and latency
-            metrics
-                .order_events
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let order_elapsed_ms = order_start_time.elapsed().as_millis() as u64;
-            if let Ok(mut samples) = metrics.order_latency_ms.lock() {
-                samples.push(order_elapsed_ms);
-            }
-
-            let fix_bytes = build_new_order_single(
-                &sender_id,
-                &target_id,
-                &symbol,
-                side.parse().unwrap_or(1),
                 qty,
                 price,
-                &clord_id,
-            );
-
-            tracing::debug!(
-                "[{}] Built FIX message for browser order, injecting into FIX engine...",
-                market_name()
-            );
-            let sent_event = WsEvent::FixMessage {
-                label: format!(
-                    "SENT ▶  ({} {} {} @ {})",
-                    if side == "1" { "BUY" } else { "SELL" },
-                    qty as u32,
-                    symbol,
-                    price
-                ),
-                body: pretty_fix(&fix_bytes),
-                tag: "send".into(),
-                recipient: Some(username.to_string()),
+                side,
+                sender,
+                target,
             };
-            // Log it to the browser as a SENT message
-            state.bus.publish(sent_event);
-
-            match state
-                .fix_session_manager
-                .send_fix(&username, &fix_bytes, state.trading.session_deps())
-                .await
-            {
-                Ok(_) => {
-                    tracing::info!(
-                        "[{}] FIX order sent for '{}': {}",
-                        market_name(),
-                        username,
-                        pretty_fix(&fix_bytes)
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "[{}] Failed to send FIX order for '{}': {}",
-                        market_name(),
-                        username,
-                        e
-                    );
-                    state
-                        .player_client
-                        .lock()
-                        .await
-                        .remove_pending_order(username, &clord_id)
-                        .await;
-                    {
-                        let mut keys = state.trading.idempotency_keys().lock().unwrap();
-                        keys.remove(&clord_id);
-                    }
-                    let error_event = WsEvent::FixMessage {
-                        label: "ERROR".into(),
-                        body: format!("Failed to send FIX order: {}", e),
-                        tag: "error".into(),
-                        recipient: Some(username.to_string()),
-                    };
-                    if let Err(e) = db::update_idempotency_key_response(
-                        &state.market_db_pool,
-                        &idempotency_key,
-                        "failed",
-                        serde_json::to_value(&error_event).unwrap(),
-                    )
-                    .await
-                    {
-                        tracing::error!(
-                            "[{}] Failed to persist failed idempotency response: {}",
-                            market_name(),
-                            e
-                        );
-                    }
-                    state.bus.publish(error_event);
-                }
-            }
-            tracing::debug!("[{}] Browser order injected into FIX engine", market_name());
+            state.trading.submit(order, username, is_admin).await;
         }
 
         BrowserCommand::Cancel {
@@ -950,70 +559,10 @@ async fn handle_browser_message(
             symbol,
             qty,
         } => {
-            let symbol = normalize_symbol(&symbol.unwrap_or_else(|| "AAPL".into()));
-            if !state.supported_symbols.contains(&symbol) {
-                state.bus.publish(WsEvent::FixMessage {
-                    label: format!("REJECTED ✕ [{}]", clord_id),
-                    body: format!("Unsupported symbol '{}'.", symbol),
-                    tag: "err".into(),
-                    recipient: Some(username.to_string()),
-                });
-                return;
-            }
-            let qty = qty.unwrap_or(0.0);
-
-            // Drop the pending order. Token balance is not changed on cancel.
             state
-                .player_client
-                .lock()
-                .await
-                .remove_pending_order(username, &clord_id)
+                .trading
+                .cancel(&clord_id, symbol.as_deref(), qty, username)
                 .await;
-
-            // Track the cancel order event for metrics
-            metrics
-                .cancel_orders
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-            let fix_bytes =
-                build_order_cancel_request(username, "SERVER1", &clord_id, &symbol, qty);
-
-            tracing::info!("[{}] Browser cancel: {}", market_name(), clord_id);
-            state.bus.publish(WsEvent::FixMessage {
-                label: format!("CANCEL ✕ ({})", clord_id),
-                body: pretty_fix(&fix_bytes),
-                tag: "send".into(),
-                recipient: Some(username.to_string()),
-            });
-
-            match state
-                .fix_session_manager
-                .send_fix(&username, &fix_bytes, state.trading.session_deps())
-                .await
-            {
-                Ok(_) => {
-                    tracing::info!(
-                        "[{}] FIX cancel sent for '{}': {}",
-                        market_name(),
-                        username,
-                        pretty_fix(&fix_bytes)
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "[{}] Failed to send FIX cancel for '{}': {}",
-                        market_name(),
-                        username,
-                        e
-                    );
-                    state.bus.publish(WsEvent::FixMessage {
-                        label: "ERROR".into(),
-                        body: format!("Failed to send FIX cancel: {}", e),
-                        tag: "error".into(),
-                        recipient: Some(username.to_string()),
-                    });
-                }
-            }
         }
 
         BrowserCommand::ResetSeq => {
@@ -1148,10 +697,6 @@ async fn handle_browser_message(
             );
         }
     }
-}
-
-fn normalize_symbol(symbol: &str) -> String {
-    symbol.trim().to_uppercase()
 }
 
 /// FIX side: exactly "1" (buy) or "2" (sell). Anything else is not an order we can price-check.
