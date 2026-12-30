@@ -21,6 +21,7 @@ use crate::order_book::OrderBookState;
 use crate::clients::player::PlayerClient;
 use crate::server::Metrics;
 use crate::state::{EventBus, TradeView, WsEvent};
+use crate::trading::display::{classify_fix_msg, pretty_fix_for_display};
 use utils::market_name;
 
 /// Coalesces OrderBook snapshot publishes by symbol.
@@ -378,70 +379,8 @@ impl FIXSessionManager {
     }
 }
 
-// ── FIX helpers ───────────────────────────────────────────────────────────────
-
-/// Pipe-delimited human-readable FIX string.
-pub fn pretty_fix(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw).replace('\x01', " │ ")
-}
-
 fn is_terminal_ord_status(ord_status: u8) -> bool {
     matches!(ord_status, 2 | 3 | 4 | 8)
-}
-
-/// Human-friendly FIX string for browser display.
-///
-/// Execution reports use fixed-point fields with 8 fractional digits in the
-/// protocol payload, but the UI should show trimmed decimals.
-pub fn pretty_fix_for_display(raw: &[u8]) -> String {
-    let s = String::from_utf8_lossy(raw);
-    s.split('\x01')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let Some((tag, value)) = part.split_once('=') else {
-                return part.to_string();
-            };
-
-            let value = match tag {
-                "6" | "14" | "31" | "32" | "38" | "44" | "151" => trim_fixed_decimal(value),
-                _ => value.to_string(),
-            };
-
-            format!("{tag}={value}")
-        })
-        .collect::<Vec<_>>()
-        .join(" │ ")
-}
-
-fn trim_fixed_decimal(value: &str) -> String {
-    let trimmed = value.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-/// Short label for a FIX message.
-pub fn classify_fix_msg(raw: &[u8]) -> String {
-    let s = String::from_utf8_lossy(raw);
-    let msg_type = s
-        .split('\x01')
-        .find(|f| f.starts_with("35="))
-        .and_then(|f| f.strip_prefix("35="))
-        .unwrap_or("?");
-
-    match msg_type {
-        "8" => "◀ EXEC REPORT (8)".into(),
-        "9" => "◀ CANCEL REJECT (9)".into(),
-        "W" => "◀ MD SNAPSHOT (W)".into(),
-        "X" => "◀ MD INCREMENTAL (X)".into(),
-        "Y" => "◀ MD REJECT (Y)".into(),
-        "0" => "◀ HEARTBEAT (0)".into(),
-        "A" => "◀ LOGON (A)".into(),
-        "5" => "◀ LOGOUT (5)".into(),
-        t => format!("◀ MSG ({t})"),
-    }
 }
 
 /// Update backend order book based on ExecutionReport status.

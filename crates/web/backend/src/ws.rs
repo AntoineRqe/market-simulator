@@ -1,5 +1,7 @@
 use crate::auth::require_admin;
-use crate::fix_session::pretty_fix;
+use crate::trading::display::pretty_fix;
+use crate::trading::fix::{build_new_order_single, build_order_cancel_request};
+use crate::trading::{order_idempotency_key, order_request_hash};
 use crate::server::{AppState, Metrics};
 use crate::state::{BrowserCommand, BusEvent, WsEvent};
 use axum::{
@@ -14,7 +16,6 @@ use axum::{
 use futures::{sink::SinkExt, stream::StreamExt};
 use players::players::PendingOrder;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1221,40 +1222,6 @@ async fn handle_browser_message(
     }
 }
 
-fn order_idempotency_key(sender_id: &str, clord_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(sender_id.as_bytes());
-    hasher.update(b"/");
-    hasher.update(clord_id.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
-fn order_request_hash(
-    sender_id: &str,
-    clord_id: &str,
-    symbol: &str,
-    side: &str,
-    qty: f64,
-    price: f64,
-    target_id: &str,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(sender_id.as_bytes());
-    hasher.update(b"|");
-    hasher.update(clord_id.as_bytes());
-    hasher.update(b"|");
-    hasher.update(symbol.as_bytes());
-    hasher.update(b"|");
-    hasher.update(side.as_bytes());
-    hasher.update(b"|");
-    hasher.update(format!("{qty:.10}").as_bytes());
-    hasher.update(b"|");
-    hasher.update(format!("{price:.10}").as_bytes());
-    hasher.update(b"|");
-    hasher.update(target_id.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
 fn normalize_symbol(symbol: &str) -> String {
     symbol.trim().to_uppercase()
 }
@@ -1271,70 +1238,6 @@ fn invalid_side_rejection(clord_id: &str, side: &str, username: &str) -> WsEvent
         tag: "err".into(),
         recipient: Some(username.to_string()),
     }
-}
-
-// ── FIX message builders ──────────────────────────────────────────────────────
-
-static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-const SOH: char = '\x01';
-
-fn next_seq() -> u32 {
-    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-fn fix_now() -> String {
-    chrono::Utc::now().format("%Y%m%d-%H:%M:%S").to_string()
-}
-
-fn checksum(raw: &str) -> String {
-    let sum: u32 = raw.bytes().map(|b| b as u32).sum();
-    format!("{:03}", sum % 256)
-}
-
-fn wrap(body: String) -> Vec<u8> {
-    let begin = format!("8=FIX.4.2{SOH}");
-    let blen = format!("9={}{SOH}", begin.len() + body.len());
-    let raw = format!("{begin}{blen}{body}");
-    let chk = checksum(&raw);
-    format!("{raw}10={chk}{SOH}").into_bytes()
-}
-
-fn build_new_order_single(
-    sender: &str,
-    target: &str,
-    symbol: &str,
-    side: u8,
-    qty: f64,
-    price: f64,
-    clord_id: &str,
-) -> Vec<u8> {
-    let now = fix_now();
-    let body = format!(
-        "35=D{SOH}49={sender}{SOH}56={target}{SOH}34={seq}{SOH}52={now}{SOH}\
-         11={clord_id}{SOH}21=1{SOH}55={symbol}{SOH}54={side}{SOH}60={now}{SOH}\
-         38={qty}{SOH}40=2{SOH}44={price:.4}{SOH}",
-        seq = next_seq(),
-        qty = qty as u32,
-    );
-    wrap(body)
-}
-
-fn build_order_cancel_request(
-    sender: &str,
-    target: &str,
-    orig_clord_id: &str,
-    symbol: &str,
-    qty: f64,
-) -> Vec<u8> {
-    let now = fix_now();
-    let clord_id = format!("ORD-WEB-{}", next_seq());
-    let body = format!(
-        "35=F{SOH}49={sender}{SOH}56={target}{SOH}34={seq}{SOH}52={now}{SOH}\
-         11={clord_id}{SOH}41={orig_clord_id}{SOH}55={symbol}{SOH}38={qty}{SOH}",
-        seq = next_seq(),
-        qty = qty as u32,
-    );
-    wrap(body)
 }
 
 #[cfg(test)]
@@ -1365,3 +1268,4 @@ mod tests {
         );
     }
 }
+
