@@ -199,7 +199,6 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
             label: classify_fix_msg(raw_msg),
             body: body.clone(),
             tag: "feed".into(),
-            recipient: Some(username.to_string()),
         };
 
         // Persist the latest FIX response for idempotent replays.
@@ -273,7 +272,7 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
         }
 
         // Broadcast so connected browser clients can display it.
-        self.events.publish(response_event);
+        self.events.publish_to(username, response_event);
     }
 
     /// Submit a validated order for `username`, in today's order: resolve the
@@ -306,11 +305,10 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
             .unwrap_or_else(|| "SERVER1".into());
         let symbol = normalize_symbol(&symbol);
         if !self.supported_symbols.contains(&symbol) {
-            self.events.publish(WsEvent::FixMessage {
+            self.events.publish_to(username, WsEvent::FixMessage {
                 label: format!("REJECTED ✕ [{}]", clord_id),
                 body: format!("Unsupported symbol '{}'.", symbol),
                 tag: "err".into(),
-                recipient: Some(username.to_string()),
             });
             return;
         }
@@ -331,18 +329,17 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                 {
                     match record.status.as_str() {
                         "processing" => {
-                            self.events.publish(WsEvent::FixMessage {
+                            self.events.publish_to(username, WsEvent::FixMessage {
                                 label: format!("IN PROGRESS [{}]", clord_id),
                                 body: "Order is already being processed.".into(),
                                 tag: "info".into(),
-                                recipient: Some(username.to_string()),
                             });
                         }
                         "completed" | "failed" => {
                             if let Some(response) = record.response {
                                 match serde_json::from_value::<WsEvent>(response) {
                                     Ok(event) => {
-                                        self.events.publish(event);
+                                        self.events.publish_to(username, event);
                                     }
                                     Err(e) => {
                                         tracing::error!(
@@ -351,20 +348,18 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                                             clord_id,
                                             e
                                         );
-                                        self.events.publish(WsEvent::FixMessage {
+                                        self.events.publish_to(username, WsEvent::FixMessage {
                                             label: "ERROR".into(),
                                             body: "Stored idempotent response is invalid.".into(),
                                             tag: "err".into(),
-                                            recipient: Some(username.to_string()),
                                         });
                                     }
                                 }
                             } else {
-                                self.events.publish(WsEvent::FixMessage {
+                                self.events.publish_to(username, WsEvent::FixMessage {
                                     label: "ERROR".into(),
                                     body: "Idempotent response is missing.".into(),
                                     tag: "err".into(),
-                                    recipient: Some(username.to_string()),
                                 });
                             }
                         }
@@ -375,11 +370,10 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                                 other,
                                 idempotency_key
                             );
-                            self.events.publish(WsEvent::FixMessage {
+                            self.events.publish_to(username, WsEvent::FixMessage {
                                 label: "ERROR".into(),
                                 body: "Order idempotency state is invalid.".into(),
                                 tag: "err".into(),
-                                recipient: Some(username.to_string()),
                             });
                         }
                     }
@@ -392,12 +386,12 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                     idempotency_key
                 );
                 self.reject_persisted(
+                    username,
                     &idempotency_key,
                     WsEvent::FixMessage {
                         label: format!("REJECTED ✕ [{}]", clord_id),
                         body: "Idempotency key reused with a different order payload.".into(),
                         tag: "err".into(),
-                        recipient: Some(username.to_string()),
                     },
                     "Failed to persist idempotency mismatch response",
                 )
@@ -411,11 +405,10 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                     clord_id,
                     e
                 );
-                self.events.publish(WsEvent::FixMessage {
+                self.events.publish_to(username, WsEvent::FixMessage {
                     label: "ERROR".into(),
                     body: "Unable to reserve idempotency key.".into(),
                     tag: "err".into(),
-                    recipient: Some(username.to_string()),
                 });
                 return;
             }
@@ -451,6 +444,7 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                     buy_check(player.tokens, reserved_notional, qty, price)
                 {
                     self.reject_persisted(
+                        username,
                         &idempotency_key,
                         WsEvent::FixMessage {
                             label: format!("REJECTED ✕ [{}]", clord_id),
@@ -459,7 +453,6 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                                 required_notional, available_tokens
                             ),
                             tag: "err".into(),
-                            recipient: Some(username.to_string()),
                         },
                         "Failed to persist BUY rejection response",
                     )
@@ -491,6 +484,7 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                             sell_check(owned_qty, reserved_sell_qty, qty)
                         {
                             self.reject_persisted(
+                                username,
                                 &idempotency_key,
                                 WsEvent::FixMessage {
                                     label: format!("REJECTED ✕ [{}]", clord_id),
@@ -499,7 +493,6 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                                         normalized_symbol, required_qty, available_qty
                                     ),
                                     tag: "err".into(),
-                                    recipient: Some(username.to_string()),
                                 },
                                 "Failed to persist SELL rejection response",
                             )
@@ -531,12 +524,12 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
 
         if !pending_order_added {
             self.reject_persisted(
+                username,
                 &idempotency_key,
                 WsEvent::FixMessage {
                     label: format!("REJECTED ✕ [{}]", clord_id),
                     body: "Unable to record pending order.".into(),
                     tag: "err".into(),
-                    recipient: Some(username.to_string()),
                 },
                 "Failed to persist pending-order rejection response",
             )
@@ -582,10 +575,9 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
             ),
             body: pretty_fix(&fix_bytes),
             tag: "send".into(),
-            recipient: Some(username.to_string()),
         };
         // Log it to the browser as a SENT message
-        self.events.publish(sent_event);
+        self.events.publish_to(username, sent_event);
 
         match self
             .sessions
@@ -614,12 +606,12 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                     .await;
                 self.idempotency_keys.lock().unwrap().remove(&clord_id);
                 self.reject_persisted(
+                    username,
                     &idempotency_key,
                     WsEvent::FixMessage {
                         label: "ERROR".into(),
                         body: format!("Failed to send FIX order: {}", e),
                         tag: "error".into(),
-                        recipient: Some(username.to_string()),
                     },
                     "Failed to persist failed idempotency response",
                 )
@@ -635,11 +627,10 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
     pub async fn cancel(&self, clord_id: &str, symbol: Option<&str>, qty: Option<f64>, username: &str) {
         let symbol = normalize_symbol(&symbol.unwrap_or("AAPL"));
         if !self.supported_symbols.contains(&symbol) {
-            self.events.publish(WsEvent::FixMessage {
+            self.events.publish_to(username, WsEvent::FixMessage {
                 label: format!("REJECTED ✕ [{}]", clord_id),
                 body: format!("Unsupported symbol '{}'.", symbol),
                 tag: "err".into(),
-                recipient: Some(username.to_string()),
             });
             return;
         }
@@ -660,11 +651,10 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
         let fix_bytes = build_order_cancel_request(username, "SERVER1", clord_id, &symbol, qty);
 
         tracing::info!("[{}] Browser cancel: {}", utils::market_name(), clord_id);
-        self.events.publish(WsEvent::FixMessage {
+        self.events.publish_to(username, WsEvent::FixMessage {
             label: format!("CANCEL ✕ ({})", clord_id),
             body: pretty_fix(&fix_bytes),
             tag: "send".into(),
-            recipient: Some(username.to_string()),
         });
 
         match self
@@ -687,19 +677,19 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                     username,
                     e
                 );
-                self.events.publish(WsEvent::FixMessage {
+                self.events.publish_to(username, WsEvent::FixMessage {
                     label: "ERROR".into(),
                     body: format!("Failed to send FIX cancel: {}", e),
                     tag: "error".into(),
-                    recipient: Some(username.to_string()),
                 });
             }
         }
     }
 
-    /// Persist `event` as the `failed` response of `idempotency_key`, then publish it.
+    /// Persist `event` as the `failed` response of `idempotency_key`, then send it
+    /// to `username` only.
     /// `persist_error` is the log text used when the persist fails.
-    async fn reject_persisted(&self, idempotency_key: &str, event: WsEvent, persist_error: &str) {
+    async fn reject_persisted(&self, username: &str, idempotency_key: &str, event: WsEvent, persist_error: &str) {
         let response = serde_json::to_value(&event).unwrap();
         if let Err(e) = self
             .idempotency
@@ -713,7 +703,7 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                 e
             );
         }
-        self.events.publish(event);
+        self.events.publish_to(username, event);
     }
 
     // ── Test accessors ──
@@ -1040,25 +1030,37 @@ mod execution_tests {
         (bus.subscribe(), bus.subscribe_targeted(username))
     }
 
-    /// Everything published since `subscribe`, in publication order.
+    /// Everything published since `subscribe`, in publication order, as
+    /// `(envelope recipient, event)`: `None` is a broadcast, `Some(user)` went
+    /// to that user's channel only.
     pub(crate) fn drain(
         rx: &mut broadcast::Receiver<BusEvent>,
         targeted: &mut broadcast::Receiver<BusEvent>,
-    ) -> Vec<WsEvent> {
+    ) -> Vec<(Option<String>, WsEvent)> {
         let mut all: Vec<BusEvent> = Vec::new();
         all.extend(rx.try_recv().into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())));
         all.extend(targeted.try_recv().into_iter().chain(std::iter::from_fn(|| targeted.try_recv().ok())));
         all.sort_by(|a, b| a.published_at.cmp(&b.published_at));
-        all.into_iter().map(|e| e.event).collect()
+        all.into_iter().map(|e| (e.recipient, e.event)).collect()
     }
 
-    pub(crate) fn json(events: &[WsEvent]) -> Vec<serde_json::Value> {
-        events.iter().map(|e| serde_json::to_value(e).unwrap()).collect()
+    /// The events alone, as JSON, for comparing against expected bodies.
+    pub(crate) fn json(events: &[(Option<String>, WsEvent)]) -> Vec<serde_json::Value> {
+        events.iter().map(|(_, e)| serde_json::to_value(e).unwrap()).collect()
     }
 
-    pub(crate) fn fix_message(label: &str, body: &str, tag: &str, recipient: &str) -> serde_json::Value {
-        serde_json::json!({"type":"fix_message","label":label,"body":body,"tag":tag,"recipient":recipient})
+    /// The envelope recipients, in order.
+    pub(crate) fn recipients(events: &[(Option<String>, WsEvent)]) -> Vec<Option<&str>> {
+        events.iter().map(|(r, _)| r.as_deref()).collect()
     }
+
+    /// A `fix_message` body as the browser sees it: no recipient key.
+    pub(crate) fn fix_message(label: &str, body: &str, tag: &str) -> serde_json::Value {
+        serde_json::json!({"type":"fix_message","label":label,"body":body,"tag":tag})
+    }
+
+    /// The envelope recipient every event of a user's own lifecycle carries.
+    pub(crate) const ALICE: Option<&str> = Some("alice");
 
     #[tokio::test]
     async fn on_execution_applies_the_report_and_publishes_it_to_the_user() {
@@ -1070,9 +1072,11 @@ mod execution_tests {
             rig.players.applied_reports(),
             vec![("alice".to_string(), crate::trading::display::pretty_fix_for_display(&report.fix_data[..report.fix_len as usize]))]
         );
+        let delivered = drain(&mut rx, &mut targeted);
+        assert_eq!(recipients(&delivered), vec![ALICE]);
         assert_eq!(
-            json(&drain(&mut rx, &mut targeted)),
-            vec![fix_message("◀ EXEC REPORT (8)", &crate::trading::display::pretty_fix_for_display(&report.fix_data[..report.fix_len as usize]), "feed", "alice")]
+            json(&delivered),
+            vec![fix_message("◀ EXEC REPORT (8)", &crate::trading::display::pretty_fix_for_display(&report.fix_data[..report.fix_len as usize]), "feed")]
         );
         assert_eq!(rig.view.snapshot_events().len(), 1);
         assert_eq!(rig.metrics.execution_latency_ms.lock().unwrap().len(), 1);
@@ -1089,7 +1093,7 @@ mod execution_tests {
         let events = drain(&mut rx, &mut targeted);
         let record = rig.store.record("key-1").expect("response stored");
         assert_eq!(record.status, "completed");
-        assert_eq!(record.response, Some(serde_json::to_value(&events[0]).unwrap()));
+        assert_eq!(record.response, Some(serde_json::to_value(&events[0].1).unwrap()));
     }
 
     #[tokio::test]
@@ -1117,8 +1121,8 @@ mod execution_tests {
         rig.trading.on_execution(&report, "alice").await;
         let events = drain(&mut rx, &mut targeted);
         assert_eq!(events.len(), 2);
-        assert!(matches!(&events[0], WsEvent::Trades { trades } if trades.len() == 1 && trades[0].quantity == 6.0 && trades[0].price == 100.5 && trades[0].id == 1));
-        assert!(matches!(&events[1], WsEvent::FixMessage { .. }));
+        assert!(matches!(&events[0].1, WsEvent::Trades { trades } if trades.len() == 1 && trades[0].quantity == 6.0 && trades[0].price == 100.5 && trades[0].id == 1));
+        assert!(matches!(&events[1].1, WsEvent::FixMessage { .. }));
         assert_eq!(rig.metrics.trades.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(rig.view.trades_snapshot().len(), 1);
 
@@ -1170,7 +1174,7 @@ mod execution_tests {
         rig.trading.on_execution(&report, "alice").await;
         let events = drain(&mut rx, &mut targeted);
         assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0], WsEvent::FixMessage { tag, recipient: Some(r), .. } if tag == "feed" && r == "alice"));
+        assert!(matches!(&events[0], (Some(r), WsEvent::FixMessage { tag, .. }) if tag == "feed" && r == "alice"));
         assert_eq!(rig.players.applied_reports().len(), 1);
     }
 
@@ -1194,7 +1198,7 @@ mod execution_tests {
         let mut fix_messages = 0;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            for event in drain(&mut rx, &mut targeted) {
+            for (_, event) in drain(&mut rx, &mut targeted) {
                 match event {
                     WsEvent::FixMessage { .. } => fix_messages += 1,
                     WsEvent::OrderBook { .. } => books += 1,
@@ -1222,7 +1226,7 @@ mod execution_tests {
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         let events = drain(&mut rx, &mut targeted);
-        let books = events.iter().filter(|e| matches!(e, WsEvent::OrderBook { .. })).count();
+        let books = events.iter().filter(|(_, e)| matches!(e, WsEvent::OrderBook { .. })).count();
         assert_eq!(books, 2, "each session flushes its own debouncer");
     }
 
@@ -1270,7 +1274,7 @@ mod submit_tests {
     use crate::clients::player::FakePlayerService;
     use serde_json::json;
 
-    fn order(clord_id: &str, symbol: &str, side: Side, qty: f64, price: f64) -> NewOrder {
+    pub(super)     fn order(clord_id: &str, symbol: &str, side: Side, qty: f64, price: f64) -> NewOrder {
         NewOrder {
             clord_id: clord_id.into(),
             symbol: symbol.into(),
@@ -1283,19 +1287,20 @@ mod submit_tests {
     }
 
     fn rejection(clord_id: &str, body: &str) -> serde_json::Value {
-        fix_message(&format!("REJECTED ✕ [{clord_id}]"), body, "err", "alice")
+        fix_message(&format!("REJECTED ✕ [{clord_id}]"), body, "err")
     }
 
     fn error(body: &str, tag: &str) -> serde_json::Value {
-        fix_message("ERROR", body, tag, "alice")
+        fix_message("ERROR", body, tag)
     }
 
     fn sent(side: &str, qty: u32, symbol: &str, price: f64) -> String {
         format!("SENT ▶  ({side} {qty} {symbol} @ {price})")
     }
 
-    /// Submit `order` as alice and return everything published, in order.
-    async fn submit(rig: &Rig, order: NewOrder) -> Vec<WsEvent> {
+    /// Submit `order` as alice and return everything published, in order, as
+    /// `(envelope recipient, event)` pairs.
+    async fn submit(rig: &Rig, order: NewOrder) -> Vec<(Option<String>, WsEvent)> {
         let (mut rx, mut targeted) = subscribe(&rig.bus, "alice");
         rig.trading.submit(order, "alice", false).await;
         drain(&mut rx, &mut targeted)
@@ -1342,12 +1347,13 @@ mod submit_tests {
         let rig = new_rig();
         submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 100.0)).await;
         let key = rig.trading.idempotency_key_for_test("C1").unwrap();
-        let stored = fix_message("◀ EXEC REPORT (8)", "8=FIX.4.2", "feed", "alice");
+        let stored = fix_message("◀ EXEC REPORT (8)", "8=FIX.4.2", "feed");
         rig.store.store_response(&key, "completed", stored.clone()).await.unwrap();
         assert!(rig.fix_rx.try_recv().is_ok());
 
         let events = submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 100.0)).await;
         assert_eq!(json(&events), vec![stored]);
+        assert_eq!(recipients(&events), vec![ALICE], "the replay goes to the requester only");
         assert_eq!(rig.players.pending_added().len(), 1, "no second pending order");
         assert!(rig.fix_rx.try_recv().is_err(), "nothing sent to the engine");
     }
@@ -1378,7 +1384,7 @@ mod submit_tests {
         let events = submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 100.0)).await;
         assert_eq!(
             json(&events),
-            vec![fix_message("IN PROGRESS [C1]", "Order is already being processed.", "info", "alice")]
+            vec![fix_message("IN PROGRESS [C1]", "Order is already being processed.", "info")]
         );
         assert!(rig.players.pending_added().is_empty());
         assert!(rig.fix_rx.try_recv().is_err());
@@ -1510,7 +1516,7 @@ mod submit_tests {
 
     // ── cancel ──
 
-    async fn cancel(rig: &Rig, clord_id: &str, symbol: Option<&str>, qty: Option<f64>) -> Vec<WsEvent> {
+    async fn cancel(rig: &Rig, clord_id: &str, symbol: Option<&str>, qty: Option<f64>) -> Vec<(Option<String>, WsEvent)> {
         let (mut rx, mut targeted) = subscribe(&rig.bus, "alice");
         rig.trading.cancel(clord_id, symbol, qty, "alice").await;
         drain(&mut rx, &mut targeted)
@@ -1596,5 +1602,50 @@ mod side_tests {
     fn fix_values_and_labels() {
         assert_eq!((Side::Buy.as_fix(), Side::Buy.as_fix_str(), Side::Buy.label()), (1, "1", "BUY"));
         assert_eq!((Side::Sell.as_fix(), Side::Sell.as_fix_str(), Side::Sell.label()), (2, "2", "SELL"));
+    }
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::execution_tests::{drain, exec_report, json, new_rig, recipients, subscribe, ALICE};
+    use super::*;
+    use serde_json::json;
+
+    /// Bob is connected too: the broadcasts reach him, alice's own messages do not.
+    #[tokio::test]
+    async fn targeted_events_reach_only_their_recipient_and_broadcasts_reach_everyone() {
+        let rig = new_rig();
+        let (mut alice_rx, mut alice_targeted) = subscribe(&rig.bus, "alice");
+        let (mut bob_rx, mut bob_targeted) = subscribe(&rig.bus, "bob");
+
+        rig.trading.submit(submit_tests::order("C1", "AAPL", Side::Buy, 1.0, 100.0), "alice", false).await;
+        let sent = drain(&mut alice_rx, &mut alice_targeted);
+        assert_eq!(recipients(&sent), vec![ALICE]);
+        assert_eq!(json(&sent)[0]["label"], json!("SENT ▶  (BUY 1 AAPL @ 100)"));
+        assert!(json(&sent)[0].get("recipient").is_none(), "no recipient on the wire");
+        assert!(drain(&mut bob_rx, &mut bob_targeted).is_empty(), "bob sees nothing of alice's order");
+
+        // An aggressor fill: the trade tape is a broadcast, the report is alice's.
+        rig.trading.on_execution(&exec_report(1, 2, 1, 100.0, 1.0, 0.0, true), "alice").await;
+        let alice_got = drain(&mut alice_rx, &mut alice_targeted);
+        assert_eq!(recipients(&alice_got), vec![None, ALICE]);
+        assert!(matches!(alice_got[0].1, WsEvent::Trades { .. }));
+        assert!(matches!(alice_got[1].1, WsEvent::FixMessage { .. }));
+
+        let bob_got = drain(&mut bob_rx, &mut bob_targeted);
+        assert_eq!(recipients(&bob_got), vec![None], "bob gets the trade, not the report");
+        assert!(matches!(bob_got[0].1, WsEvent::Trades { .. }));
+    }
+
+    #[tokio::test]
+    async fn publishing_to_a_user_without_a_socket_is_a_no_op() {
+        let rig = new_rig();
+        let (mut rx, mut targeted) = subscribe(&rig.bus, "alice");
+        assert_eq!(rig.bus.publish_to("nobody", WsEvent::Status { connected: true }), 0);
+        assert_eq!(rig.bus.publish_to("alice", WsEvent::Status { connected: true }), 1);
+        assert_eq!(rig.bus.publish(WsEvent::Status { connected: false }), 1);
+        let events = drain(&mut rx, &mut targeted);
+        assert_eq!(recipients(&events), vec![ALICE, None]);
+        assert_eq!(json(&events), vec![serde_json::json!({"type":"status","connected":true}), serde_json::json!({"type":"status","connected":false})]);
     }
 }

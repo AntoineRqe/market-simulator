@@ -112,7 +112,6 @@ async fn handle_socket(
                     .send(Message::Text(
                         serde_json::to_string(&WsEvent::Status {
                             connected: false,
-                            recipient: None,
                         })
                         .unwrap()
                         .into(),
@@ -130,7 +129,6 @@ async fn handle_socket(
                 .send(Message::Text(
                     serde_json::to_string(&WsEvent::Status {
                         connected: false,
-                        recipient: None,
                     })
                     .unwrap()
                     .into(),
@@ -176,16 +174,14 @@ async fn handle_socket(
     };
 
     // Browser connected — tell this user that the FIX engine is ready.
-    state.bus.publish(WsEvent::Status {
+    state.bus.publish_to(&username, WsEvent::Status {
         connected: true,
-        recipient: Some(username.clone()),
     });
 
     // Also send it directly to this socket immediately.
     // This keeps first-render UX deterministic even if targeted queue delivery is delayed.
     let status = serde_json::to_string(&WsEvent::Status {
         connected: true,
-        recipient: None,
     })
     .unwrap();
     let _ = send_text_message(&mut sender, status.into(), ws_metrics.clone()).await;
@@ -314,9 +310,8 @@ async fn handle_socket(
     }
 
     // WebSocket disconnected — FIX session stays alive for offline portfolio updates.
-    state.bus.publish(WsEvent::Status {
+    state.bus.publish_to(&username, WsEvent::Status {
         connected: false,
-        recipient: Some(username),
     });
 }
 
@@ -332,20 +327,12 @@ async fn handle_bus_event(
     let BusEvent {
         event,
         published_at,
+        recipient,
     } = bus_event;
-    let allow_event = match &event {
-        WsEvent::FixMessage {
-            recipient: Some(recipient),
-            ..
-        } => recipient == username,
-        WsEvent::Status {
-            recipient: Some(recipient),
-            ..
-        } => recipient == username,
-        _ => true,
-    };
-
-    if !allow_event {
+    // A targeted event is delivered on its recipient's own channel, but a
+    // receiver left over from an earlier subscription on this socket must not
+    // see it: filter on the envelope, not on the event.
+    if recipient.as_deref().is_some_and(|recipient| recipient != username) {
         return Ok(());
     }
 
@@ -548,12 +535,12 @@ async fn handle_browser_message(
                 sender,
                 target,
             };
-            match new_order(command, username) {
+            match new_order(command) {
                 Ok(order) => {
                     state.trading.submit(order, username, is_admin).await;
                 }
                 Err(rejection) => {
-                    state.bus.publish(rejection);
+                    state.bus.publish_to(username, rejection);
                 }
             }
         }
@@ -575,11 +562,10 @@ async fn handle_browser_message(
             }
             // We'll handle sequence numbers in the FIX engine
             // For now just ack it
-            state.bus.publish(WsEvent::FixMessage {
+            state.bus.publish_to(username, WsEvent::FixMessage {
                 label: "INFO".into(),
                 body: "Sequence number reset.".into(),
                 tag: "info".into(),
-                recipient: Some(username.to_string()),
             });
         }
 
@@ -593,7 +579,7 @@ async fn handle_browser_message(
                 Ok(mut client) => match client.reset_market(ResetRequest {}).await {
                     Ok(resp) => {
                         let r = resp.into_inner();
-                        let (tag, label, body, recipient) = if r.success {
+                        let (tag, label, body, targeted) = if r.success {
                             let (players_touched, orders_removed) =
                                 state.player_client.lock().await.reset_market_state().await;
                             let cleared_symbols = state.market_view.clear();
@@ -627,31 +613,36 @@ async fn handle_browser_message(
                                 "err",
                                 format!("RESET FAILED: {}", r.message),
                                 r.message,
-                                Some(username.to_string()),
+                                Some(username),
                             )
                         };
-                        state.bus.publish(WsEvent::FixMessage {
+                        let event = WsEvent::FixMessage {
                             label,
                             body,
                             tag: tag.into(),
-                            recipient,
-                        });
+                        };
+                        match targeted {
+                            Some(recipient) => {
+                                state.bus.publish_to(recipient, event);
+                            }
+                            None => {
+                                state.bus.publish(event);
+                            }
+                        }
                     }
                     Err(e) => {
-                        state.bus.publish(WsEvent::FixMessage {
+                        state.bus.publish_to(username, WsEvent::FixMessage {
                             label: "ERROR".into(),
                             body: format!("gRPC ResetMarket call failed: {e}"),
                             tag: "err".into(),
-                            recipient: Some(username.to_string()),
                         });
                     }
                 },
                 Err(e) => {
-                    state.bus.publish(WsEvent::FixMessage {
+                    state.bus.publish_to(username, WsEvent::FixMessage {
                         label: "ERROR".into(),
                         body: format!("Failed to connect to gRPC server: {e}"),
                         tag: "err".into(),
-                        recipient: Some(username.to_string()),
                     });
                 }
             }
@@ -668,22 +659,19 @@ async fn handle_browser_message(
                     label: "INFO".into(),
                     body: format!("Reset token balances for {players_reset} player(s)."),
                     tag: "info".into(),
-                    recipient: None,
                 });
             } else {
-                state.bus.publish(WsEvent::FixMessage {
+                state.bus.publish_to(username, WsEvent::FixMessage {
                     label: "ERROR".into(),
                     body: "Unable to reset tokens: no players found.".into(),
                     tag: "err".into(),
-                    recipient: Some(username.to_string()),
                 });
             }
         }
 
         BrowserCommand::Disconnect => {
-            state.bus.publish(WsEvent::Status {
+            state.bus.publish_to(username, WsEvent::Status {
                 connected: false,
-                recipient: Some(username.to_string()),
             });
         }
 
@@ -704,8 +692,9 @@ async fn handle_browser_message(
 }
 
 /// The only place a browser command becomes an order. A side other than the
-/// FIX values "1" (buy) or "2" (sell) yields the rejection event instead.
-fn new_order(cmd: BrowserCommand, username: &str) -> Result<NewOrder, WsEvent> {
+/// FIX values "1" (buy) or "2" (sell) yields the rejection event instead; the
+/// caller decides who to send it to.
+fn new_order(cmd: BrowserCommand) -> Result<NewOrder, WsEvent> {
     let BrowserCommand::Order {
         clord_id,
         symbol,
@@ -726,7 +715,6 @@ fn new_order(cmd: BrowserCommand, username: &str) -> Result<NewOrder, WsEvent> {
                 label: format!("REJECTED ✕ [{}]", clord_id),
                 body: format!("Invalid side '{}'.", side),
                 tag: "err".into(),
-                recipient: Some(username.to_string()),
             })
         }
     };
@@ -761,7 +749,7 @@ mod tests {
     #[test]
     fn a_browser_order_becomes_a_new_order_with_a_typed_side() {
         for (wire, side) in [("1", Side::Buy), ("2", Side::Sell)] {
-            let order = new_order(browser_order(wire), "alice").expect("valid side");
+            let order = new_order(browser_order(wire)).expect("valid side");
             assert_eq!(order.side, side);
             assert_eq!(order.clord_id, "C1");
             assert_eq!(order.symbol, "AAPL");
@@ -772,7 +760,7 @@ mod tests {
     #[test]
     fn any_side_but_one_or_two_is_the_invalid_side_rejection() {
         for bad in ["", "0", "3", "BUY", "sell", " 1", "1 ", "11"] {
-            let event = new_order(browser_order(bad), "alice").expect_err("invalid side");
+            let event = new_order(browser_order(bad)).expect_err("invalid side");
             assert_eq!(
                 serde_json::to_value(&event).unwrap(),
                 serde_json::json!({
@@ -780,7 +768,6 @@ mod tests {
                     "label": "REJECTED ✕ [C1]",
                     "body": format!("Invalid side '{bad}'."),
                     "tag": "err",
-                    "recipient": "alice",
                 }),
                 "{bad:?}"
             );

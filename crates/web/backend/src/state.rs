@@ -17,6 +17,10 @@ pub const TARGETED_BROADCAST_CAPACITY: usize = 256;
 pub(crate) struct BusEvent {
     pub(crate) event: WsEvent,
     pub(crate) published_at: Instant,
+    /// Who the event is for. `None` is a broadcast to every connected browser;
+    /// `Some(username)` travels on that user's own channel only. It is an
+    /// envelope field, never part of the `WsEvent` JSON.
+    pub(crate) recipient: Option<String>,
 }
 
 #[derive(Clone)]
@@ -40,13 +44,10 @@ impl EventBus {
         let _ = self.metrics.set(metrics);
     }
 
+    /// Broadcast `event` to every connected browser.
     /// Called from the sync FIX thread — non-blocking, never fails silently.
     /// Returns the number of active browser subscribers that received the event.
     pub(crate) fn publish(&self, event: WsEvent) -> usize {
-        if let Some(recipient) = recipient_key(&event) {
-            return self.publish_targeted(&recipient, event);
-        }
-
         let order_book_levels = match &event {
             WsEvent::OrderBook { bids, asks, .. } => Some(bids.len().saturating_add(asks.len())),
             _ => None,
@@ -58,6 +59,7 @@ impl EventBus {
             .send(BusEvent {
                 event,
                 published_at: Instant::now(),
+                recipient: None,
             })
             .unwrap_or(0);
 
@@ -70,6 +72,26 @@ impl EventBus {
         }
 
         sent
+    }
+
+    /// Send `event` to `username` only. Returns how many of that user's
+    /// receivers got it (0 when the user has no open socket).
+    pub(crate) fn publish_to(&self, username: &str, event: WsEvent) -> usize {
+        let tx = self.targeted_txs.lock().unwrap().get(username).cloned();
+        let Some(tx) = tx else {
+            return 0;
+        };
+
+        tx.send(BusEvent {
+            event,
+            published_at: Instant::now(),
+            recipient: Some(username.to_string()),
+        })
+        .unwrap_or_else(|_| {
+            // Drop stale per-user channel entries once all listeners are gone.
+            self.targeted_txs.lock().unwrap().remove(username);
+            0
+        })
     }
 
     pub(crate) fn subscribe_targeted(&self, username: &str) -> broadcast::Receiver<BusEvent> {
@@ -91,36 +113,5 @@ impl EventBus {
 
     pub(crate) fn metrics(&self) -> Option<Arc<types::MarketMetrics>> {
         self.metrics.get().cloned()
-    }
-
-    fn publish_targeted(&self, recipient: &str, event: WsEvent) -> usize {
-        let tx = self.targeted_txs.lock().unwrap().get(recipient).cloned();
-        let Some(tx) = tx else {
-            return 0;
-        };
-
-        tx.send(BusEvent {
-            event,
-            published_at: Instant::now(),
-        })
-        .unwrap_or_else(|_| {
-            // Drop stale per-user channel entries once all listeners are gone.
-            self.targeted_txs.lock().unwrap().remove(recipient);
-            0
-        })
-    }
-}
-
-fn recipient_key(event: &WsEvent) -> Option<String> {
-    match event {
-        WsEvent::FixMessage {
-            recipient: Some(recipient),
-            ..
-        }
-        | WsEvent::Status {
-            recipient: Some(recipient),
-            ..
-        } => Some(recipient.clone()),
-        _ => None,
     }
 }

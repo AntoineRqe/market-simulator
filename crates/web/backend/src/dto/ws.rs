@@ -35,15 +35,11 @@ pub enum WsEvent {
         label: String, // e.g. "EXEC_REPORT", "MARKET_DATA_SNAPSHOT"
         body: String,  // e.g. "8=FIX.4.2 | 9=123 | 35=8 | ..."
         tag: String,   // e.g. "exec_report", "market_data" — useful for CSS styling in the browser
-        #[serde(skip_serializing_if = "Option::is_none")]
-        recipient: Option<String>, // targeted browser username; None means broadcast to all
     },
 
     /// Connection status changed
     Status {
         connected: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        recipient: Option<String>,
     },
 
     /// Sent to the browser immediately after a WebSocket connection is
@@ -164,52 +160,25 @@ mod tests {
     }
 
     #[test]
-    fn fix_message_omits_an_absent_recipient() {
-        let event = WsEvent::FixMessage {
-            label: "SENT ▶".into(),
-            body: "8=FIX.4.2".into(),
-            tag: "send".into(),
-            recipient: None,
-        };
-        assert_eq!(
-            ser(&event),
-            json!({"type":"fix_message","label":"SENT ▶","body":"8=FIX.4.2","tag":"send"})
-        );
-    }
-
-    #[test]
-    fn fix_message_serializes_a_present_recipient() {
+    fn fix_message_has_no_recipient_key() {
+        // The recipient travels on the bus envelope (`BusEvent`), never on the wire.
         let event = WsEvent::FixMessage {
             label: "REJECTED ✕ [C1]".into(),
             body: "Invalid side '3'.".into(),
             tag: "err".into(),
-            recipient: Some("alice".into()),
         };
         assert_eq!(
             ser(&event),
-            json!({"type":"fix_message","label":"REJECTED ✕ [C1]","body":"Invalid side '3'.","tag":"err","recipient":"alice"})
+            json!({"type":"fix_message","label":"REJECTED ✕ [C1]","body":"Invalid side '3'.","tag":"err"})
         );
     }
 
     #[test]
-    fn status_omits_an_absent_recipient() {
-        let event = WsEvent::Status {
-            connected: true,
-            recipient: None,
-        };
-        assert_eq!(ser(&event), json!({"type":"status","connected":true}));
-    }
-
-    #[test]
-    fn status_serializes_a_present_recipient() {
+    fn status_has_no_recipient_key() {
         let event = WsEvent::Status {
             connected: false,
-            recipient: Some("alice".into()),
         };
-        assert_eq!(
-            ser(&event),
-            json!({"type":"status","connected":false,"recipient":"alice"})
-        );
+        assert_eq!(ser(&event), json!({"type":"status","connected":false}));
     }
 
     #[test]
@@ -383,10 +352,12 @@ mod tests {
                 WsEvent::OrderBook { symbol: String::new(), bids: vec![], asks: vec![], timestamp_ms: 0 },
                 "order_book",
             ),
-            (WsEvent::Status { connected: true, recipient: None }, "status"),
+            (WsEvent::Status { connected: true }, "status"),
         ];
         for (event, tag) in tags {
-            assert_eq!(ser(&event)["type"], json!(tag));
+            let json = ser(&event);
+            assert_eq!(json["type"], json!(tag));
+            assert!(json.get("recipient").is_none(), "{tag} must not carry a recipient");
         }
     }
 
