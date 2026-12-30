@@ -1,4 +1,7 @@
-use crate::fix_session::FIXSessionManager;
+use crate::auth::{LocalJwtVerifier, Verifier};
+use crate::session::FIXSessionManager;
+use crate::trading::Trading;
+use crate::trading::idempotency::DbIdempotencyStore;
 use crate::login::api_login_handler;
 use crate::metrics::{create_metrics_registry, metrics_handler};
 use crate::market_view::MarketView;
@@ -14,7 +17,7 @@ use axum::{
 use db;
 use fix::engine::FixRawMsg;
 use sqlx::PgPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,15 +41,23 @@ fn format_error_chain(err: &(dyn Error + 'static)) -> String {
 
 pub type Metrics = types::MarketMetrics;
 
-/// Everything axum handlers need — cheap to clone, Arc-backed internally.
+/// Everything the HTTP layer needs — cheap to clone, Arc-backed internally.
+/// Handlers parse, call a feature (`trading`, `market_view`, the player client)
+/// and publish the result; they never lock the order book or the trade tape.
 #[derive(Clone)]
-pub struct AppState {
+pub struct Services {
     /// Event bus for publishing FIX messages and other server-side events to browsers.
     pub bus: EventBus,
     /// gRPC address of the MarketControl service (e.g. "http://[::1]:50051").
     pub grpc_addr: String,
-    /// gRPC client for the player service (running on separate port, e.g. 50052).
+    /// gRPC client for the player service (running on separate port, e.g. 50052),
+    /// for the non-trading calls (login, visitors, admin resets, player state).
+    /// `trading` holds the same `Arc`.
     pub player_client: Arc<tokio::sync::Mutex<PlayerClient>>,
+    /// The order lifecycle feature.
+    pub trading: Arc<Trading<PlayerClient, DbIdempotencyStore>>,
+    /// Token verifier chosen at startup (read by the WebSocket handler).
+    pub verifier: Verifier,
     /// The market's view: order book built from execution reports and the trade tape.
     pub market_view: Arc<MarketView>,
     /// Number of currently connected browser websocket sessions.
@@ -59,8 +70,6 @@ pub struct AppState {
     pub market_db_pool: PgPool,
     /// Uppercased symbols supported by this market.
     pub supported_symbols: HashSet<String>,
-    /// Map from client ClOrdID to idempotency key for FIX response updates.
-    pub idempotency_keys: Arc<Mutex<HashMap<String, String>>>,
 }
 
 /// Start the web server on the given port, serving the trading terminal and API endpoints. This will block the current thread until shutdown is requested.
@@ -198,17 +207,29 @@ async fn serve(
         }
     }
 
-    let state = AppState {
+    let session_manager = FIXSessionManager::new(fix_tx);
+    let trading = Trading::new_cyclic(
+        player_client.clone(),
+        DbIdempotencyStore::new(market_db_pool.clone()),
+        session_manager.clone(),
+        market_view.clone(),
+        bus.clone(),
+        metrics.clone(),
+        supported_symbols.clone().into_iter().collect(),
+    );
+
+    let state = Services {
         bus,
         grpc_addr,
         player_client: player_client,
+        trading,
+        verifier: Verifier::Local(LocalJwtVerifier::shared()),
         market_view: market_view.clone(),
         active_visitors: Arc::new(AtomicUsize::new(0)),
         total_visitors: Arc::new(AtomicUsize::new(0)),
-        fix_session_manager: FIXSessionManager::new(fix_tx),
+        fix_session_manager: session_manager,
         market_db_pool,
         supported_symbols: supported_symbols.into_iter().collect(),
-        idempotency_keys: Arc::new(Mutex::new(HashMap::new())),
     };
     state.bus.set_metrics(Arc::clone(&metrics));
 

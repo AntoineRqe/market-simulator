@@ -1,7 +1,7 @@
 pub mod auth;
 pub mod clients;
 pub mod dto;
-pub mod fix_session;
+pub mod session;
 pub mod gateway;
 pub mod login;
 pub mod market_view;

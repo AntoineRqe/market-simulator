@@ -709,6 +709,7 @@ impl PlayerService for PlayerClient {
 /// Every method returns immediately, so tests of the order lifecycle need
 /// neither a gRPC server nor a database.
 #[cfg(test)]
+#[derive(Clone)]
 pub(crate) struct FakePlayerService {
     inner: Arc<std::sync::Mutex<FakePlayerState>>,
 }

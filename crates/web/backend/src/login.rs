@@ -1,5 +1,5 @@
 use crate::auth::admin_password;
-use crate::server::{AppState, Metrics};
+use crate::server::{Services, Metrics};
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use players::generate_token;
 use serde::Deserialize;
@@ -18,7 +18,7 @@ pub struct LoginRequest {
 /// and player login (with username/password registration or authentication).
 /// Returns a token issued by the Player Service.
 pub async fn api_login_handler(
-    State(state): State<AppState>,
+    State(state): State<Services>,
     Extension(metrics): Extension<Arc<Metrics>>,
     Json(body): Json<LoginRequest>,
 ) -> impl IntoResponse {
@@ -167,7 +167,7 @@ pub async fn api_login_handler(
     }
 }
 
-pub async fn api_trades_handler(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn api_trades_handler(State(state): State<Services>) -> impl IntoResponse {
     let trades: Vec<crate::dto::ws::TradeView> = state.market_view.trades_snapshot();
 
     Json(serde_json::json!({

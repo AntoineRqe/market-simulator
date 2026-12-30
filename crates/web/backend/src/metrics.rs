@@ -1,4 +1,4 @@
-use crate::server::{AppState, Metrics};
+use crate::server::{Services, Metrics};
 /// Prometheus metrics collection and export for the web server
 ///
 /// Provides:
@@ -56,12 +56,12 @@ pub fn create_metrics_registry() -> Registry {
 pub async fn metrics_handler(
     Extension(registry): Extension<Arc<Registry>>,
     Extension(metrics): Extension<Arc<Metrics>>,
-    State(state): State<AppState>,
+    State(state): State<Services>,
 ) -> Response {
     // Encode all metrics in Prometheus text format
     let mut buffer = String::new();
 
-    // Add business metrics from AppState
+    // Add business metrics from Services
     buffer.push_str("# HELP login_attempts_total Total login attempts\n");
     buffer.push_str("# TYPE login_attempts_total counter\n");
     buffer.push_str(&format!(

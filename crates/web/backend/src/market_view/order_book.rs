@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Stable u64 hash of a ClOrdId string, used as the order_id key in the backend order book.
-/// Must be consistent between server.rs (startup load) and fix_session.rs (live updates).
+/// Must be consistent between server.rs (startup load) and trading (live updates).
 pub fn stable_order_id_from_cl_ord_id(cl_ord_id: &str) -> u64 {
     let mut fixed = [0u8; 20];
     let bytes = cl_ord_id.as_bytes();

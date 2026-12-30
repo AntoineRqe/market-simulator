@@ -4,6 +4,8 @@ use std::future::Future;
 #[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
 use std::sync::Mutex;
 
 /// The idempotency-storage boundary of the trading logic. Two methods, mirroring the
@@ -65,6 +67,28 @@ pub(crate) struct InMemoryIdempotencyStore {
     records: Mutex<HashMap<String, db::IdempotencyRecord>>,
     fail_claims: Mutex<bool>,
     fail_stores: Mutex<bool>,
+}
+
+/// A shared store is a store (tests hold the fake behind an `Arc` so they can
+/// inspect it while `Trading` owns it).
+#[cfg(test)]
+impl<T: IdempotencyStore + ?Sized> IdempotencyStore for Arc<T> {
+    fn claim(
+        &self,
+        key: &str,
+        request_hash: Option<&str>,
+    ) -> impl Future<Output = Result<db::IdempotencyClaim, sqlx::Error>> + Send {
+        (**self).claim(key, request_hash)
+    }
+
+    fn store_response(
+        &self,
+        key: &str,
+        status: &str,
+        response: serde_json::Value,
+    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send {
+        (**self).store_response(key, status, response)
+    }
 }
 
 #[cfg(test)]
@@ -139,14 +163,13 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             Err(sqlx::Error::PoolClosed)
         } else {
             let mut records = self.records.lock().unwrap();
-            match records.get_mut(key) {
-                Some(record) => {
-                    record.status = status.to_string();
-                    record.response = Some(response);
-                    Ok(())
-                }
-                None => Err(sqlx::Error::RowNotFound),
+            // Like the production UPDATE ... WHERE key: a key nobody claimed
+            // updates no row and is not an error.
+            if let Some(record) = records.get_mut(key) {
+                record.status = status.to_string();
+                record.response = Some(response);
             }
+            Ok(())
         };
         std::future::ready(result)
     }

@@ -2,7 +2,7 @@ use crate::auth::require_admin;
 use crate::trading::display::pretty_fix;
 use crate::trading::fix::{build_new_order_single, build_order_cancel_request};
 use crate::trading::{order_idempotency_key, order_request_hash};
-use crate::server::{AppState, Metrics};
+use crate::server::{Services, Metrics};
 use crate::dto::ws::{BrowserCommand, WsParams, WsEvent};
 use crate::state::BusEvent;
 use axum::{
@@ -64,7 +64,7 @@ fn is_expected_ws_disconnect(err_text: &str) -> bool {
 /// - An HTTP response that upgrades to a WebSocket connection if authentication succeeds, or an error
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
-    State(state): State<AppState>,
+    State(state): State<Services>,
     Extension(metrics): Extension<Arc<Metrics>>,
     Query(params): Query<WsParams>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -91,7 +91,7 @@ pub async fn ws_handler(
 /// - `addr`: The client's socket address, used for logging and recording connection info in the player store.
 async fn handle_socket(
     socket: WebSocket,
-    state: AppState,
+    state: Services,
     metrics: Arc<Metrics>,
     username: String,
     token: String,
@@ -386,7 +386,7 @@ async fn handle_bus_event(
 /// This is called on every new connection and after every relevant event (like order updates or executions) to keep the browser in sync with the latest state.
 async fn send_player_state(
     sender: &mut futures::stream::SplitSink<WebSocket, Message>,
-    state: &AppState,
+    state: &Services,
     username: &str,
     is_admin: bool,
 ) {
@@ -454,7 +454,7 @@ async fn send_player_state(
 /// Send full order book state to the browser client.
 async fn send_order_book_snapshots(
     sender: &mut futures::stream::SplitSink<WebSocket, Message>,
-    state: &AppState,
+    state: &Services,
 ) {
     let events = state.market_view.snapshot_events();
 
@@ -468,7 +468,7 @@ async fn send_order_book_snapshots(
 /// Send trades snapshot to the browser for price chart initialization.
 async fn send_trades_snapshot(
     sender: &mut futures::stream::SplitSink<WebSocket, Message>,
-    state: &AppState,
+    state: &Services,
 ) {
     let (trades, trades_count) = {
         let trades: Vec<crate::dto::ws::TradeView> = state.market_view.trades_snapshot();
@@ -510,7 +510,7 @@ async fn send_text_message(
 /// Handle a command received from the browser client. This may involve sending FIX messages over TCP to the engine, which will then process them and publish events back to the bus.
 async fn handle_browser_message(
     text: &str,
-    state: &AppState,
+    state: &Services,
     metrics: &Arc<Metrics>,
     username: &str,
     is_admin: bool,
@@ -847,7 +847,7 @@ async fn handle_browser_message(
             }
 
             {
-                let mut keys = state.idempotency_keys.lock().unwrap();
+                let mut keys = state.trading.idempotency_keys().lock().unwrap();
                 keys.insert(clord_id.clone(), idempotency_key.clone());
             }
 
@@ -891,16 +891,7 @@ async fn handle_browser_message(
 
             match state
                 .fix_session_manager
-                .send_fix(
-                    &username,
-                    &fix_bytes,
-                    state.player_client.clone(),
-                    state.market_db_pool.clone(),
-                    state.idempotency_keys.clone(),
-                    &state.bus,
-                    Arc::clone(metrics),
-                    state.market_view.clone(),
-                )
+                .send_fix(&username, &fix_bytes, state.trading.session_deps())
                 .await
             {
                 Ok(_) => {
@@ -925,7 +916,7 @@ async fn handle_browser_message(
                         .remove_pending_order(username, &clord_id)
                         .await;
                     {
-                        let mut keys = state.idempotency_keys.lock().unwrap();
+                        let mut keys = state.trading.idempotency_keys().lock().unwrap();
                         keys.remove(&clord_id);
                     }
                     let error_event = WsEvent::FixMessage {
@@ -997,16 +988,7 @@ async fn handle_browser_message(
 
             match state
                 .fix_session_manager
-                .send_fix(
-                    &username,
-                    &fix_bytes,
-                    state.player_client.clone(),
-                    state.market_db_pool.clone(),
-                    state.idempotency_keys.clone(),
-                    &state.bus,
-                    Arc::clone(metrics),
-                    state.market_view.clone(),
-                )
+                .send_fix(&username, &fix_bytes, state.trading.session_deps())
                 .await
             {
                 Ok(_) => {

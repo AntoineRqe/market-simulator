@@ -1,7 +1,7 @@
 pub mod local;
 
 use crate::state::EventBus;
-use local::LocalJwtVerifier;
+pub(crate) use local::LocalJwtVerifier;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::sync::Arc;
