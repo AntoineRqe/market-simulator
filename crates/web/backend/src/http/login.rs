@@ -1,4 +1,5 @@
 use crate::auth::admin_password;
+use crate::dto::rest::{ErrorResponse, LoginResponse, TradesResponse};
 use crate::http::server::{Services, Metrics};
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use players::generate_token;
@@ -62,9 +63,7 @@ pub async fn api_login_handler(
 
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({
-                                "error": "Failed to generate token",
-                            })),
+                            Json(ErrorResponse::new("Failed to generate token")),
                         )
                             .into_response();
                     }
@@ -79,11 +78,7 @@ pub async fn api_login_handler(
                 tracing::info!("[{}] Admin authenticated", market_name());
                 return (
                     StatusCode::OK,
-                    Json(serde_json::json!({
-                        "token": admin_token,
-                        "username": "admin",
-                        "is_admin": true
-                    })),
+                    Json(LoginResponse::admin(admin_token)),
                 )
                     .into_response();
             }
@@ -101,9 +96,7 @@ pub async fn api_login_handler(
 
                 return (
                     StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({
-                        "error": format!("Admin authentication failed: {}", e),
-                    })),
+                    Json(ErrorResponse::new(format!("Admin authentication failed: {}", e))),
                 )
                     .into_response();
             }
@@ -136,11 +129,11 @@ pub async fn api_login_handler(
             );
             (
                 StatusCode::OK,
-                Json(serde_json::json!({
-                    "token": auth_result.token,
-                    "username": auth_result.username,
-                    "is_admin": auth_result.is_admin
-                })),
+                Json(LoginResponse {
+                    is_admin: auth_result.is_admin,
+                    token: auth_result.token,
+                    username: auth_result.username,
+                }),
             )
                 .into_response()
         }
@@ -158,9 +151,7 @@ pub async fn api_login_handler(
 
             (
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({
-                    "error": e,
-                })),
+                Json(ErrorResponse::new(e)),
             )
                 .into_response()
         }
@@ -170,8 +161,5 @@ pub async fn api_login_handler(
 pub async fn api_trades_handler(State(state): State<Services>) -> impl IntoResponse {
     let trades: Vec<crate::dto::ws::TradeView> = state.market_view.trades_snapshot();
 
-    Json(serde_json::json!({
-        "success": true,
-        "trades": trades,
-    }))
+    Json(TradesResponse::success(trades))
 }

@@ -2,3 +2,5 @@
 //! Depends on nothing else in this crate.
 
 pub mod ws;
+
+pub mod rest;
