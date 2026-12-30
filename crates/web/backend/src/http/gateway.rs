@@ -1,4 +1,7 @@
-use serde::Deserialize;
+use crate::dto::rest::{
+    GatewayErrorResponse, GatewayLoginRequest, GatewayLoginResponse, MarketCredentials, MarketLoginReply,
+    MarketLoginRequest,
+};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -153,27 +156,6 @@ async fn gateway_markets_handler(State(state): State<LoginGatewayState>) -> Json
     Json(crate::auth::advertised_markets(&state.markets))
 }
 
-#[derive(Deserialize)]
-struct GatewayLoginRequest {
-    username: String,
-    password: String,
-}
-
-#[derive(serde::Serialize)]
-struct MarketCredentials {
-    name: String,
-    token: String,
-    url: String,
-    is_admin: bool,
-}
-
-#[derive(serde::Serialize)]
-struct GatewayLoginResponse {
-    username: String,
-    is_admin: bool,
-    markets: Vec<MarketCredentials>,
-}
-
 async fn gateway_login_handler(
     State(state): State<LoginGatewayState>,
     headers: HeaderMap,
@@ -183,10 +165,7 @@ async fn gateway_login_handler(
     if markets.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": "No market login endpoint is configured.",
-                "code": "NO_MARKET_LOGIN_ENDPOINT"
-            })),
+            Json(GatewayErrorResponse::NO_MARKET_LOGIN_ENDPOINT),
         )
             .into_response();
     }
@@ -200,10 +179,7 @@ async fn gateway_login_handler(
             tracing::error!("[gateway] Failed to build HTTP client for login proxy: {e}");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "Gateway login service initialization failed.",
-                    "code": "GATEWAY_LOGIN_INIT_FAILED"
-                })),
+                Json(GatewayErrorResponse::LOGIN_INIT_FAILED),
             )
                 .into_response();
         }
@@ -217,10 +193,10 @@ async fn gateway_login_handler(
         let endpoint = format!("{}/api/login", market.url.trim_end_matches('/'));
         let response = match client
             .post(&endpoint)
-            .json(&serde_json::json!({
-                "username": body.username,
-                "password": body.password
-            }))
+            .json(&MarketLoginRequest {
+                password: body.password.clone(),
+                username: body.username.clone(),
+            })
             .send()
             .await
         {
@@ -243,17 +219,8 @@ async fn gateway_login_handler(
             .unwrap_or_else(|_| serde_json::json!({}));
 
         if status.is_success() {
-            // Extract token from market response
-            let token = payload
-                .get("token")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let is_admin = payload
-                .get("is_admin")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            // Extract token and admin flag from market response
+            let MarketLoginReply { token, is_admin } = MarketLoginReply::from_payload(&payload);
 
             user_is_admin = user_is_admin || is_admin;
             let market_url = client_market_url(&market, &headers);
@@ -304,10 +271,7 @@ async fn gateway_login_handler(
     // Otherwise, all markets were unreachable
     (
         StatusCode::BAD_GATEWAY,
-        Json(serde_json::json!({
-            "error": "Could not reach any market login endpoint.",
-            "code": "MARKET_LOGIN_UNREACHABLE"
-        })),
+        Json(GatewayErrorResponse::MARKET_LOGIN_UNREACHABLE),
     )
         .into_response()
 }

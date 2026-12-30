@@ -1027,4 +1027,3 @@ mod tests {
         assert_eq!(asks[0].order_type, OrderType::LimitOrder); // The ask should have the correct order type
     }
 }
-PriceLevel

@@ -182,6 +182,23 @@ Technical choices and discussion about the architecture and design of the simula
 | `web` | Web interface layer (WebSocket/API) for interacting with the simulator. | [Web Client](crates/web/README.md) |
 | `db` | PostgreSQL persistence for order events/results, trades, and pending orders. | [Database](crates/db/README.md) |
 
+### Web backend layout (`crates/web/backend/src`)
+
+The backend is organised by feature; see [backend-feature-modules-design.md](papers/backend-feature-modules-design.md) for the rules.
+
+| Module | What lives there |
+|---|---|
+| `http/` | `server.rs` (startup, `Services`, router), `ws.rs` (browser socket loop and command dispatch), `login.rs` (`/api/login`, `/api/trades`), `gateway.rs` (login gateway) |
+| `trading/` | `Trading` (submit, cancel, execution handling), FIX message builders (`fix.rs`), display helpers (`display.rs`), the idempotency store port (`idempotency.rs`) |
+| `market_view/` | `MarketView` (order book view and trade tape) and the order book types it owns |
+| `auth/` | `Principal`, `TokenVerifier`, the local JWT verifier, market/admin helpers |
+| `clients/` | `PlayerService` port and its gRPC client |
+| `session/` | FIX session manager: one session per user, the engine reader task |
+| `dto/` | Wire types: `ws.rs` (WebSocket events and commands), `rest.rs` (login, trades, gateway bodies) |
+| `state.rs`, `metrics.rs` | `EventBus`; Prometheus metrics |
+
+`lib.rs` re-exports `run_web_server`, `run_login_gateway`, `MarketInfo` and `EventBus`, and keeps `backend::order_book::OrderBookState` and `backend::server::Metrics` resolving for the root crate.
+
 ## Technical stack
 
 | Component | Technical stack |
@@ -303,9 +320,26 @@ When reporting a problem, include:
 
 ## Roadmap
 
+Design papers for the web items are in [`papers/`](papers/).
+
+### Done
+
+- Cancel orders in the order book and matching engine.
+- Multiple symbols per market: one order book engine and queue per symbol in `stocks`.
+- Order side validation in the web backend (only Buy `1` and Sell `2` are accepted).
+
+### Next: web backend
+
+- Restructure `crates/web/backend` into feature modules with a service layer and typed DTOs: [backend-feature-modules-design.md](papers/backend-feature-modules-design.md).
+- OIDC login with browser redirect and PKCE, using a lightweight identity provider (Rauthy as the reference), a TLS hybrid post-quantum key exchange, and ML-DSA token signatures when the library and the IdP support them: [oidc-login-design.md](papers/oidc-login-design.md). Depends on the restructure (auth seam).
+
+### Trading engine
+
+- Add the Replace command (FIX `35=G`) and the Stop and StopLimit order types to the order book and matching engine.
+- Improve recovery workflows with snapshots + incremental logs.
+
+### Infrastructure and tooling
+
 - Create a private network so anyone can receive multicast market data updates and connect to the FIX port without exposing the server to the internet.
 - Implement the replayer based on log files to allow for backtesting and analysis of market data.
-- Add more command [Cancel, Replace] and order types [Stop, StopLimit] to the order book and matching engine.
-- Add more instruments and support for multiple symbols in the order book and matching engine.
-- Improve recovery workflows with snapshots + incremental logs.
 - Expand market data tooling and multicast consumers.

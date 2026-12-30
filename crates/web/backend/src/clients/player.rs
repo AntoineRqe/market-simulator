@@ -43,6 +43,7 @@ use players::pb::players::v1::{
 };
 use players::players::{HoldingSummary, PendingOrder};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -539,4 +540,519 @@ pub struct PlayerStateView {
     pub id_suffix: String,
     pub visitor_count: usize,
     pub total_visitor_count: usize,
+}
+
+/// The players-service boundary used by the trading logic.
+///
+/// One method per public method of [`PlayerClient`], with the same names and
+/// signatures, written as return-position `impl Future` (no `async-trait`)
+/// so the futures are provably `Send` when awaited from `tokio::spawn`ed
+/// tasks in generic code. `PlayerClient` implements it in production; the
+/// tests use `FakePlayerService`.
+pub trait PlayerService {
+    fn authenticate_or_register(
+        &mut self,
+        username: &str,
+        password: &str,
+    ) -> impl Future<Output = Result<AuthenticationResult, String>> + Send;
+
+    /// Get a player's full state (tokens, pending orders, holdings).
+    fn get_player_state(
+        &mut self,
+        username: &str,
+    ) -> impl Future<Output = Option<PlayerStateView>> + Send;
+
+    /// Get holdings for a player.
+    fn get_holdings_summary(
+        &mut self,
+        username: &str,
+    ) -> impl Future<Output = HashMap<String, HoldingSummary>> + Send;
+
+    /// Get order owners mapping (clord_id -> username).
+    fn get_order_owners(&mut self) -> impl Future<Output = HashMap<String, String>> + Send;
+
+    /// Add a pending order for a player.
+    fn add_pending_order(
+        &mut self,
+        username: &str,
+        order: PendingOrder,
+    ) -> impl Future<Output = bool> + Send;
+
+    /// Remove a pending order for a player.
+    fn remove_pending_order(
+        &mut self,
+        username: &str,
+        clord_id: &str,
+    ) -> impl Future<Output = bool> + Send;
+
+    /// Record a visitor connection and return all-time visitor count.
+    fn record_visit(&mut self) -> impl Future<Output = usize> + Send;
+
+    /// Get current active visitor count.
+    fn active_visitors(&mut self) -> impl Future<Output = usize> + Send;
+
+    /// Get total all-time visitor count.
+    fn total_visitors(&mut self) -> impl Future<Output = usize> + Send;
+
+    /// Update visitor counts in the player service.
+    fn update_visitors(
+        &mut self,
+        active: i32,
+        total: i32,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Reset all tokens for a player.
+    fn reset_tokens(&mut self, username: &str) -> impl Future<Output = ()> + Send;
+
+    /// Reset market state (admin command).
+    fn reset_market_state(&mut self) -> impl Future<Output = (usize, usize)> + Send;
+
+    /// Reset all tokens (admin command).
+    fn reset_all_tokens(&mut self) -> impl Future<Output = usize> + Send;
+
+    /// Apply a FIX execution report to update player portfolio.
+    fn apply_fix_execution_report(
+        &mut self,
+        username: &str,
+        fix_body: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+impl PlayerService for PlayerClient {
+    fn authenticate_or_register(
+        &mut self,
+        username: &str,
+        password: &str,
+    ) -> impl Future<Output = Result<AuthenticationResult, String>> + Send {
+        PlayerClient::authenticate_or_register(self, username, password)
+    }
+
+    fn get_player_state(
+        &mut self,
+        username: &str,
+    ) -> impl Future<Output = Option<PlayerStateView>> + Send {
+        PlayerClient::get_player_state(self, username)
+    }
+
+    fn get_holdings_summary(
+        &mut self,
+        username: &str,
+    ) -> impl Future<Output = HashMap<String, HoldingSummary>> + Send {
+        PlayerClient::get_holdings_summary(self, username)
+    }
+
+    fn get_order_owners(&mut self) -> impl Future<Output = HashMap<String, String>> + Send {
+        PlayerClient::get_order_owners(self)
+    }
+
+    fn add_pending_order(
+        &mut self,
+        username: &str,
+        order: PendingOrder,
+    ) -> impl Future<Output = bool> + Send {
+        PlayerClient::add_pending_order(self, username, order)
+    }
+
+    fn remove_pending_order(
+        &mut self,
+        username: &str,
+        clord_id: &str,
+    ) -> impl Future<Output = bool> + Send {
+        PlayerClient::remove_pending_order(self, username, clord_id)
+    }
+
+    fn record_visit(&mut self) -> impl Future<Output = usize> + Send {
+        PlayerClient::record_visit(self)
+    }
+
+    fn active_visitors(&mut self) -> impl Future<Output = usize> + Send {
+        PlayerClient::active_visitors(self)
+    }
+
+    fn total_visitors(&mut self) -> impl Future<Output = usize> + Send {
+        PlayerClient::total_visitors(self)
+    }
+
+    fn update_visitors(
+        &mut self,
+        active: i32,
+        total: i32,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        PlayerClient::update_visitors(self, active, total)
+    }
+
+    fn reset_tokens(&mut self, username: &str) -> impl Future<Output = ()> + Send {
+        PlayerClient::reset_tokens(self, username)
+    }
+
+    fn reset_market_state(&mut self) -> impl Future<Output = (usize, usize)> + Send {
+        PlayerClient::reset_market_state(self)
+    }
+
+    fn reset_all_tokens(&mut self) -> impl Future<Output = usize> + Send {
+        PlayerClient::reset_all_tokens(self)
+    }
+
+    fn apply_fix_execution_report(
+        &mut self,
+        username: &str,
+        fix_body: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        PlayerClient::apply_fix_execution_report(self, username, fix_body)
+    }
+}
+
+/// Test double for [`PlayerService`]: a configurable player state, a
+/// configurable `add_pending_order` result, a configurable
+/// `apply_fix_execution_report` failure, and a record of the calls it saw.
+///
+/// Every method returns immediately, so tests of the order lifecycle need
+/// neither a gRPC server nor a database.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct FakePlayerService {
+    inner: Arc<std::sync::Mutex<FakePlayerState>>,
+}
+
+#[cfg(test)]
+struct FakePlayerState {
+    player: Option<PlayerStateView>,
+    add_pending_ok: bool,
+    apply_report_err: Option<String>,
+    state_fetches: usize,
+    pending_added: Vec<(String, PendingOrder)>,
+    pending_removed: Vec<(String, String)>,
+    applied_reports: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+impl Default for FakePlayerService {
+    fn default() -> Self {
+        Self::with_inner(FakePlayerState {
+            player: None,
+            add_pending_ok: true,
+            apply_report_err: None,
+            state_fetches: 0,
+            pending_added: Vec::new(),
+            pending_removed: Vec::new(),
+            applied_reports: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+impl FakePlayerService {
+    fn with_inner(state: FakePlayerState) -> Self {
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(state)),
+        }
+    }
+
+    /// A fake whose only player is `username`, holding `tokens` and nothing else.
+    pub(crate) fn with_player(username: &str, tokens: f64) -> Self {
+        Self::default().with_state(PlayerStateView {
+            username: username.to_string(),
+            tokens,
+            pending_orders: Vec::new(),
+            holdings: HashMap::new(),
+            order_owners: HashMap::new(),
+            id_suffix: String::new(),
+            visitor_count: 0,
+            total_visitor_count: 0,
+        })
+    }
+
+    /// Replace the state the fake returns (for any username it names).
+    pub(crate) fn with_state(self, player: PlayerStateView) -> Self {
+        self.inner.lock().unwrap().player = Some(player);
+        self
+    }
+
+    /// Make `add_pending_order` return `false` (it still records the call).
+    pub(crate) fn with_add_pending_ok(self, ok: bool) -> Self {
+        self.inner.lock().unwrap().add_pending_ok = ok;
+        self
+    }
+
+    /// Make `apply_fix_execution_report` fail with this message.
+    pub(crate) fn with_apply_report_err(self, err: String) -> Self {
+        self.inner.lock().unwrap().apply_report_err = Some(err);
+        self
+    }
+
+    /// Add a holding for the fake's player.
+    pub(crate) fn with_holding(self, symbol: &str, quantity: f64) -> Self {
+        self.inner
+            .lock()
+            .unwrap()
+            .player
+            .as_mut()
+            .map(|player| {
+                player.holdings.insert(
+                    symbol.to_string(),
+                    HoldingSummary {
+                        quantity,
+                        avg_price: 0.0,
+                    },
+                )
+            });
+        self
+    }
+
+    /// Put an order on the player's pending list without recording a call.
+    pub(crate) fn with_pending_order(self, order: PendingOrder) -> Self {
+        if let Some(player) = self.inner.lock().unwrap().player.as_mut() {
+            player.pending_orders.push(order);
+        }
+        self
+    }
+
+    pub(crate) fn state_fetches(&self) -> usize {
+        self.inner.lock().unwrap().state_fetches
+    }
+
+    pub(crate) fn pending_added(&self) -> Vec<(String, PendingOrder)> {
+        self.inner.lock().unwrap().pending_added.clone()
+    }
+
+    pub(crate) fn pending_removed(&self) -> Vec<(String, String)> {
+        self.inner.lock().unwrap().pending_removed.clone()
+    }
+
+    pub(crate) fn applied_reports(&self) -> Vec<(String, String)> {
+        self.inner.lock().unwrap().applied_reports.clone()
+    }
+}
+
+#[cfg(test)]
+impl PlayerService for FakePlayerService {
+    fn authenticate_or_register(
+        &mut self,
+        _username: &str,
+        _password: &str,
+    ) -> impl Future<Output = Result<AuthenticationResult, String>> + Send {
+        std::future::ready(Err("FakePlayerService does not authenticate".to_string()))
+    }
+
+    fn get_player_state(
+        &mut self,
+        username: &str,
+    ) -> impl Future<Output = Option<PlayerStateView>> + Send {
+        let mut inner = self.inner.lock().unwrap();
+        inner.state_fetches += 1;
+        let state = inner.player.as_ref().filter(|p| p.username == username).cloned();
+        std::future::ready(state)
+    }
+
+    fn get_holdings_summary(
+        &mut self,
+        username: &str,
+    ) -> impl Future<Output = HashMap<String, HoldingSummary>> + Send {
+        let mut inner = self.inner.lock().unwrap();
+        inner.state_fetches += 1;
+        let holdings = inner
+            .player
+            .as_ref()
+            .filter(|p| p.username == username)
+            .map(|p| p.holdings.clone())
+            .unwrap_or_default();
+        std::future::ready(holdings)
+    }
+
+    fn get_order_owners(&mut self) -> impl Future<Output = HashMap<String, String>> + Send {
+        let owners = self
+            .inner
+            .lock()
+            .unwrap()
+            .player
+            .as_ref()
+            .map(|p| p.order_owners.clone())
+            .unwrap_or_default();
+        std::future::ready(owners)
+    }
+
+    fn add_pending_order(
+        &mut self,
+        username: &str,
+        order: PendingOrder,
+    ) -> impl Future<Output = bool> + Send {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pending_added.push((username.to_string(), order.clone()));
+        if !inner.add_pending_ok {
+            return std::future::ready(false);
+        }
+        match inner.player.as_mut().filter(|p| p.username == username) {
+            Some(player) => {
+                player.pending_orders.push(order);
+                std::future::ready(true)
+            }
+            None => std::future::ready(false),
+        }
+    }
+
+    fn remove_pending_order(
+        &mut self,
+        username: &str,
+        clord_id: &str,
+    ) -> impl Future<Output = bool> + Send {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .pending_removed
+            .push((username.to_string(), clord_id.to_string()));
+        let Some(player) = inner
+            .player
+            .as_mut()
+            .filter(|p| p.username == username)
+        else {
+            return std::future::ready(false);
+        };
+        let before = player.pending_orders.len();
+        player.pending_orders.retain(|o| o.cl_ord_id != clord_id);
+        std::future::ready(player.pending_orders.len() != before)
+    }
+
+    fn record_visit(&mut self) -> impl Future<Output = usize> + Send {
+        std::future::ready(0)
+    }
+
+    fn active_visitors(&mut self) -> impl Future<Output = usize> + Send {
+        std::future::ready(0)
+    }
+
+    fn total_visitors(&mut self) -> impl Future<Output = usize> + Send {
+        std::future::ready(0)
+    }
+
+    fn update_visitors(
+        &mut self,
+        _active: i32,
+        _total: i32,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn reset_tokens(&mut self, _username: &str) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    fn reset_market_state(&mut self) -> impl Future<Output = (usize, usize)> + Send {
+        std::future::ready((0, 0))
+    }
+
+    fn reset_all_tokens(&mut self) -> impl Future<Output = usize> + Send {
+        std::future::ready(0)
+    }
+
+    fn apply_fix_execution_report(
+        &mut self,
+        username: &str,
+        fix_body: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .applied_reports
+            .push((username.to_string(), fix_body.to_string()));
+        let result = match &inner.apply_report_err {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        };
+        std::future::ready(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(cl_ord_id: &str, side: &str, qty: f64, price: f64) -> PendingOrder {
+        PendingOrder {
+            cl_ord_id: cl_ord_id.to_string(),
+            symbol: "AAPL".to_string(),
+            side: side.to_string(),
+            qty,
+            price,
+        }
+    }
+
+    #[test]
+    fn player_client_implements_player_service() {
+        fn assert_impl<T: PlayerService>() {}
+        assert_impl::<PlayerClient>();
+    }
+
+    #[tokio::test]
+    async fn the_fake_returns_the_configured_state_for_its_player_only() {
+        let mut svc = FakePlayerService::with_player("alice", 1_000.0);
+        let state = svc.get_player_state("alice").await.expect("alice exists");
+        assert_eq!(state.username, "alice");
+        assert_eq!(state.tokens, 1_000.0);
+        assert!(svc.get_player_state("bob").await.is_none());
+        assert_eq!(svc.state_fetches(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_fake_without_a_player_has_no_state() {
+        let mut svc = FakePlayerService::default();
+        assert!(svc.get_player_state("alice").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn add_pending_order_records_the_call_and_updates_the_state() {
+        let mut svc = FakePlayerService::with_player("alice", 1_000.0);
+        assert!(svc.add_pending_order("alice", order("C1", "1", 10.0, 5.0)).await);
+        let added = svc.pending_added();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].0, "alice");
+        assert_eq!(added[0].1.cl_ord_id, "C1");
+        let state = svc.get_player_state("alice").await.unwrap();
+        assert_eq!(state.pending_orders.len(), 1);
+        assert_eq!(state.pending_orders[0].cl_ord_id, "C1");
+    }
+
+    #[tokio::test]
+    async fn a_failing_add_pending_order_records_the_call_but_not_the_order() {
+        let mut svc = FakePlayerService::with_player("alice", 1_000.0).with_add_pending_ok(false);
+        assert!(!svc.add_pending_order("alice", order("C1", "1", 10.0, 5.0)).await);
+        assert_eq!(svc.pending_added().len(), 1);
+        assert!(svc.get_player_state("alice").await.unwrap().pending_orders.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_pending_order_removes_it_from_the_state_and_records_the_call() {
+        let mut svc = FakePlayerService::with_player("alice", 1_000.0);
+        svc.add_pending_order("alice", order("C1", "1", 10.0, 5.0)).await;
+        assert!(svc.remove_pending_order("alice", "C1").await);
+        assert_eq!(svc.pending_removed(), vec![("alice".to_string(), "C1".to_string())]);
+        assert!(svc.get_player_state("alice").await.unwrap().pending_orders.is_empty());
+        assert!(!svc.remove_pending_order("alice", "C1").await);
+    }
+
+    #[test]
+    fn holdings_and_pending_orders_can_be_seeded_on_the_fake() {
+        let svc = FakePlayerService::with_player("alice", 1_000.0)
+            .with_holding("AAPL", 50.0)
+            .with_pending_order(order("C1", "2", 5.0, 3.0));
+        let inner = svc.inner.lock().unwrap();
+        let player = inner.player.as_ref().unwrap();
+        assert_eq!(player.holdings["AAPL"].quantity, 50.0);
+        assert_eq!(player.pending_orders[0].cl_ord_id, "C1");
+        assert!(inner.pending_added.is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_fix_execution_report_succeeds_unless_told_to_fail() {
+        let mut svc = FakePlayerService::with_player("alice", 1_000.0);
+        assert!(svc.apply_fix_execution_report("alice", "8=FIX").await.is_ok());
+        assert_eq!(
+            svc.applied_reports(),
+            vec![("alice".to_string(), "8=FIX".to_string())]
+        );
+        let mut failing = FakePlayerService::with_player("alice", 1_000.0)
+            .with_apply_report_err("boom".to_string());
+        assert_eq!(
+            failing.apply_fix_execution_report("alice", "8=FIX").await,
+            Err("boom".to_string())
+        );
+        assert_eq!(failing.applied_reports().len(), 1);
+    }
 }
