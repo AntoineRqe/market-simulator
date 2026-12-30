@@ -593,6 +593,14 @@ async fn handle_browser_message(
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "SERVER1".into());
+            // Reject unknown sides before anything else: the BUY/SELL balance checks
+            // below only recognise "1" and "2", so any other value would skip both.
+            if !is_valid_order_side(&side) {
+                state
+                    .bus
+                    .publish(invalid_side_rejection(&clord_id, &side, username));
+                return;
+            }
             let symbol = normalize_symbol(&symbol);
             if !state.supported_symbols.contains(&symbol) {
                 let event = WsEvent::FixMessage {
@@ -1251,6 +1259,20 @@ fn normalize_symbol(symbol: &str) -> String {
     symbol.trim().to_uppercase()
 }
 
+/// FIX side: exactly "1" (buy) or "2" (sell). Anything else is not an order we can price-check.
+fn is_valid_order_side(side: &str) -> bool {
+    matches!(side, "1" | "2")
+}
+
+fn invalid_side_rejection(clord_id: &str, side: &str, username: &str) -> WsEvent {
+    WsEvent::FixMessage {
+        label: format!("REJECTED ✕ [{}]", clord_id),
+        body: format!("Invalid side '{}'.", side),
+        tag: "err".into(),
+        recipient: Some(username.to_string()),
+    }
+}
+
 // ── FIX message builders ──────────────────────────────────────────────────────
 
 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -1313,4 +1335,33 @@ fn build_order_cancel_request(
         qty = qty as u32,
     );
     wrap(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_side_accepts_only_buy_and_sell() {
+        assert!(is_valid_order_side("1"));
+        assert!(is_valid_order_side("2"));
+        for bad in ["", "0", "3", "BUY", "sell", " 1", "1 ", "11"] {
+            assert!(!is_valid_order_side(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn invalid_side_rejection_is_targeted_and_matches_rejection_shape() {
+        let event = invalid_side_rejection("C1", "3", "alice");
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({
+                "type": "fix_message",
+                "label": "REJECTED ✕ [C1]",
+                "body": "Invalid side '3'.",
+                "tag": "err",
+                "recipient": "alice",
+            })
+        );
+    }
 }
