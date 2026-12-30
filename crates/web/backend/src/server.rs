@@ -2,7 +2,7 @@ use crate::fix_session::FIXSessionManager;
 use crate::login::api_login_handler;
 use crate::metrics::{create_metrics_registry, metrics_handler};
 use crate::order_book::{OrderBookState, stable_order_id_from_cl_ord_id};
-use crate::player_client::PlayerClient;
+use crate::clients::player::PlayerClient;
 use crate::state::EventBus;
 use crate::state::TradeView;
 use crate::ws::ws_handler;

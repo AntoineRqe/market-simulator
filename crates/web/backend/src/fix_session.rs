@@ -18,7 +18,7 @@ use types::consts::RB_SIZE;
 use types::{ExecReportData, ExecutionReportMessage};
 
 use crate::order_book::OrderBookState;
-use crate::player_client::PlayerClient;
+use crate::clients::player::PlayerClient;
 use crate::server::Metrics;
 use crate::state::{EventBus, TradeView, WsEvent};
 use utils::market_name;
