@@ -35,13 +35,57 @@ fn normalize_symbol(symbol: &str) -> String {
     symbol.trim().to_uppercase()
 }
 
+/// Which side an order is on. The wire and the player service use the FIX
+/// values `"1"` and `"2"`; trading only ever sees this type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+impl Side {
+    /// `"1"` for BUY, `"2"` for SELL: exactly `matches!(s, "1" | "2")`.
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "1" => Some(Side::Buy),
+            "2" => Some(Side::Sell),
+            _ => None,
+        }
+    }
+
+    /// FIX tag 54 (ExecutionReport and NewOrderSingle `Side`) as a number.
+    pub fn as_fix(self) -> u8 {
+        match self {
+            Side::Buy => 1,
+            Side::Sell => 2,
+        }
+    }
+
+    /// The same value as text, for the player service and the request hash.
+    pub fn as_fix_str(self) -> &'static str {
+        match self {
+            Side::Buy => "1",
+            Side::Sell => "2",
+        }
+    }
+
+    /// The word used in `SENT ▶` labels and log lines.
+    pub fn label(self) -> &'static str {
+        match self {
+            Side::Buy => "BUY",
+            Side::Sell => "SELL",
+        }
+    }
+}
+
 /// An order as the HTTP layer hands it to trading, after wire validation.
+#[derive(Debug)]
 pub struct NewOrder {
     pub clord_id: String,
     pub symbol: String,
     pub qty: f64,
     pub price: f64,
-    pub side: String,
+    pub side: Side,
     pub sender: Option<String>,
     pub target: Option<String>,
 }
@@ -240,8 +284,6 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
     /// back. Every rejection is persisted as the key's `failed` response before
     /// it is published.
     ///
-    /// `side` is exactly "1" (BUY) or "2" (SELL): the HTTP layer rejects any other
-    /// value before calling this.
     pub async fn submit(&self, order: NewOrder, username: &str, is_admin: bool) {
         let NewOrder {
             clord_id,
@@ -275,7 +317,7 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
 
         let idempotency_key = order_idempotency_key(&sender_id, &clord_id);
         let request_hash =
-            order_request_hash(&sender_id, &clord_id, &symbol, &side, qty, price, &target_id);
+            order_request_hash(&sender_id, &clord_id, &symbol, side.as_fix_str(), qty, price, &target_id);
 
         match self
             .idempotency
@@ -382,7 +424,7 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
         tracing::info!(
             "[{}] Browser order: {} {} {} @ {}",
             utils::market_name(),
-            if side == "1" { "BUY" } else { "SELL" },
+            side.label(),
             qty as u32,
             symbol,
             price
@@ -396,12 +438,13 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
             .get_player_state(username)
             .await;
 
-        if side == "1" {
-            if let Some(player) = &player_state {
+        match side {
+            Side::Buy => {
+                if let Some(player) = &player_state {
                 let reserved_notional: f64 = player
                     .pending_orders
                     .iter()
-                    .filter(|order| order.side == "1")
+                    .filter(|order| order.side == Side::Buy.as_fix_str())
                     .map(|order| order.qty * order.price)
                     .sum();
                 if let Err((required_notional, available_tokens)) =
@@ -424,43 +467,45 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                     return;
                 }
             }
-        } else if side == "2" {
-            if qty.is_finite() && qty > 0.0 && !is_admin {
-                if let Some(player) = &player_state {
-                    let normalized_symbol = symbol.to_uppercase();
-                    let owned_qty = player
-                        .holdings
-                        .get(&normalized_symbol)
-                        .map(|holding| holding.quantity)
-                        .unwrap_or(0.0);
-                    let reserved_sell_qty: f64 = player
-                        .pending_orders
-                        .iter()
-                        .filter(|order| {
-                            order.side == "2"
-                                && order.symbol.eq_ignore_ascii_case(&normalized_symbol)
-                        })
-                        .map(|order| order.qty)
-                        .sum();
+            }
+            Side::Sell => {
+                if qty.is_finite() && qty > 0.0 && !is_admin {
+                    if let Some(player) = &player_state {
+                        let normalized_symbol = symbol.to_uppercase();
+                        let owned_qty = player
+                            .holdings
+                            .get(&normalized_symbol)
+                            .map(|holding| holding.quantity)
+                            .unwrap_or(0.0);
+                        let reserved_sell_qty: f64 = player
+                            .pending_orders
+                            .iter()
+                            .filter(|order| {
+                                order.side == Side::Sell.as_fix_str()
+                                    && order.symbol.eq_ignore_ascii_case(&normalized_symbol)
+                            })
+                            .map(|order| order.qty)
+                            .sum();
 
-                    if let Err((required_qty, available_qty)) =
-                        sell_check(owned_qty, reserved_sell_qty, qty)
-                    {
-                        self.reject_persisted(
-                            &idempotency_key,
-                            WsEvent::FixMessage {
-                                label: format!("REJECTED ✕ [{}]", clord_id),
-                                body: format!(
-                                    "Insufficient equity inventory for SELL {}: required {:.0}, available {:.0}.",
-                                    normalized_symbol, required_qty, available_qty
-                                ),
-                                tag: "err".into(),
-                                recipient: Some(username.to_string()),
-                            },
-                            "Failed to persist SELL rejection response",
-                        )
-                        .await;
-                        return;
+                        if let Err((required_qty, available_qty)) =
+                            sell_check(owned_qty, reserved_sell_qty, qty)
+                        {
+                            self.reject_persisted(
+                                &idempotency_key,
+                                WsEvent::FixMessage {
+                                    label: format!("REJECTED ✕ [{}]", clord_id),
+                                    body: format!(
+                                        "Insufficient equity inventory for SELL {}: required {:.0}, available {:.0}.",
+                                        normalized_symbol, required_qty, available_qty
+                                    ),
+                                    tag: "err".into(),
+                                    recipient: Some(username.to_string()),
+                                },
+                                "Failed to persist SELL rejection response",
+                            )
+                            .await;
+                            return;
+                        }
                     }
                 }
             }
@@ -477,7 +522,7 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
                 PendingOrder {
                     cl_ord_id: clord_id.clone(),
                     symbol: symbol.clone(),
-                    side: side.clone(),
+                    side: side.as_fix_str().to_string(),
                     qty,
                     price,
                 },
@@ -517,7 +562,7 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
             &sender_id,
             &target_id,
             &symbol,
-            side.parse().unwrap_or(1),
+            side.as_fix(),
             qty,
             price,
             &clord_id,
@@ -530,7 +575,7 @@ impl<P: PlayerService + Send + 'static, I: IdempotencyStore + 'static> Trading<P
         let sent_event = WsEvent::FixMessage {
             label: format!(
                 "SENT ▶  ({} {} {} @ {})",
-                if side == "1" { "BUY" } else { "SELL" },
+                side.label(),
                 qty as u32,
                 symbol,
                 price
@@ -1225,13 +1270,13 @@ mod submit_tests {
     use crate::clients::player::FakePlayerService;
     use serde_json::json;
 
-    fn order(clord_id: &str, symbol: &str, side: &str, qty: f64, price: f64) -> NewOrder {
+    fn order(clord_id: &str, symbol: &str, side: Side, qty: f64, price: f64) -> NewOrder {
         NewOrder {
             clord_id: clord_id.into(),
             symbol: symbol.into(),
             qty,
             price,
-            side: side.into(),
+            side,
             sender: None,
             target: None,
         }
@@ -1260,7 +1305,7 @@ mod submit_tests {
     async fn a_new_buy_order_is_recorded_announced_and_sent() {
         let rig = new_rig();
         // 5 × 100.5 = 502.5 tokens, within alice's 1000.
-        let events = submit(&rig, order("C1", " aapl ", "1", 5.0, 100.5)).await;
+        let events = submit(&rig, order("C1", " aapl ", Side::Buy, 5.0, 100.5)).await;
         assert_eq!(json(&events).len(), 1);
         assert_eq!(json(&events)[0]["label"], json!(sent("BUY", 5, "AAPL", 100.5)));
         assert_eq!(json(&events)[0]["tag"], json!("send"));
@@ -1268,7 +1313,7 @@ mod submit_tests {
         assert_eq!(added.len(), 1);
         assert_eq!(added[0].0, "alice");
         assert_eq!(added[0].1.symbol, "AAPL");
-        assert_eq!(added[0].1.side, "1");
+        assert_eq!(added[0].1.side, "1".to_string(), "the player service still receives the FIX string");
         assert!(rig.trading.idempotency_key_for_test("C1").is_some());
         let bytes = rig.fix_rx.try_recv().unwrap();
         let text = String::from_utf8_lossy(&bytes.data[..bytes.len as usize]).to_string();
@@ -1285,7 +1330,7 @@ mod submit_tests {
     async fn a_new_sell_order_is_labelled_sell_and_sent_with_side_two() {
         let rig = new_rig();
         rig.players.clone().with_holding("MSFT", 10.0);
-        let events = submit(&rig, order("C2", "MSFT", "2", 3.0, 200.0)).await;
+        let events = submit(&rig, order("C2", "MSFT", Side::Sell, 3.0, 200.0)).await;
         assert_eq!(json(&events)[0]["label"], json!(sent("SELL", 3, "MSFT", 200.0)));
         let bytes = rig.fix_rx.try_recv().unwrap();
         let text = String::from_utf8_lossy(&bytes.data[..bytes.len as usize]).to_string();
@@ -1295,13 +1340,13 @@ mod submit_tests {
     #[tokio::test]
     async fn resubmitting_a_completed_order_replays_its_stored_response() {
         let rig = new_rig();
-        submit(&rig, order("C1", "AAPL", "1", 10.0, 100.0)).await;
+        submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 100.0)).await;
         let key = rig.trading.idempotency_key_for_test("C1").unwrap();
         let stored = fix_message("◀ EXEC REPORT (8)", "8=FIX.4.2", "feed", "alice");
         rig.store.store_response(&key, "completed", stored.clone()).await.unwrap();
         assert!(rig.fix_rx.try_recv().is_ok());
 
-        let events = submit(&rig, order("C1", "AAPL", "1", 10.0, 100.0)).await;
+        let events = submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 100.0)).await;
         assert_eq!(json(&events), vec![stored]);
         assert_eq!(rig.players.pending_added().len(), 1, "no second pending order");
         assert!(rig.fix_rx.try_recv().is_err(), "nothing sent to the engine");
@@ -1310,11 +1355,11 @@ mod submit_tests {
     #[tokio::test]
     async fn resubmitting_with_a_different_payload_is_rejected_and_stored() {
         let rig = new_rig();
-        submit(&rig, order("C1", "AAPL", "1", 10.0, 100.0)).await;
+        submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 100.0)).await;
         assert!(rig.fix_rx.try_recv().is_ok());
         let key = rig.trading.idempotency_key_for_test("C1").unwrap();
 
-        let events = submit(&rig, order("C1", "AAPL", "1", 10.0, 101.0)).await;
+        let events = submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 101.0)).await;
         let expected = rejection("C1", "Idempotency key reused with a different order payload.");
         assert_eq!(json(&events), vec![expected.clone()]);
         let record = rig.store.record(&key).unwrap();
@@ -1330,7 +1375,7 @@ mod submit_tests {
         let hash = order_request_hash("alice", "C1", "AAPL", "1", 10.0, 100.0, "SERVER1");
         rig.store.claim(&order_idempotency_key("alice", "C1"), Some(&hash)).await.unwrap();
 
-        let events = submit(&rig, order("C1", "AAPL", "1", 10.0, 100.0)).await;
+        let events = submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 100.0)).await;
         assert_eq!(
             json(&events),
             vec![fix_message("IN PROGRESS [C1]", "Order is already being processed.", "info", "alice")]
@@ -1343,7 +1388,7 @@ mod submit_tests {
     async fn a_failed_claim_publishes_the_error_and_does_nothing_else() {
         let rig = new_rig();
         rig.store.fail_claims(true);
-        let events = submit(&rig, order("C1", "AAPL", "1", 10.0, 100.0)).await;
+        let events = submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 100.0)).await;
         assert_eq!(json(&events), vec![error("Unable to reserve idempotency key.", "err")]);
         assert_eq!(rig.players.state_fetches(), 0);
         assert!(rig.players.pending_added().is_empty());
@@ -1353,7 +1398,7 @@ mod submit_tests {
     #[tokio::test]
     async fn a_buy_beyond_the_tokens_is_rejected_stored_and_not_recorded() {
         let rig = new_rig();
-        let events = submit(&rig, order("C1", "AAPL", "1", 100.0, 100.0)).await;
+        let events = submit(&rig, order("C1", "AAPL", Side::Buy, 100.0, 100.0)).await;
         let expected = rejection("C1", "Insufficient tokens for BUY order: required 10000.00, available 1000.00.");
         assert_eq!(json(&events), vec![expected.clone()]);
         // A rejection never enters the order → key map; the store still has it.
@@ -1371,11 +1416,11 @@ mod submit_tests {
         rig.players.clone().with_pending_order(players::players::PendingOrder {
             cl_ord_id: "C0".into(),
             symbol: "MSFT".into(),
-            side: "1".into(),
+            side: Side::Buy.as_fix().to_string(),
             qty: 5.0,
             price: 100.0,
         });
-        let events = submit(&rig, order("C1", "AAPL", "1", 10.0, 99.0)).await;
+        let events = submit(&rig, order("C1", "AAPL", Side::Buy, 10.0, 99.0)).await;
         assert_eq!(
             json(&events),
             vec![rejection("C1", "Insufficient tokens for BUY order: required 990.00, available 500.00.")]
@@ -1387,14 +1432,14 @@ mod submit_tests {
         let rig = new_rig();
         rig.players.clone().with_holding("AAPL", 5.0);
         let (mut rx, mut targeted) = subscribe(&rig.bus, "alice");
-        rig.trading.submit(order("C1", "AAPL", "2", 10.0, 100.0), "alice", false).await;
+        rig.trading.submit(order("C1", "AAPL", Side::Sell, 10.0, 100.0), "alice", false).await;
         let expected = rejection("C1", "Insufficient equity inventory for SELL AAPL: required 10, available 5.");
         assert_eq!(json(&drain(&mut rx, &mut targeted)), vec![expected.clone()]);
         assert!(rig.players.pending_added().is_empty());
         assert!(rig.fix_rx.try_recv().is_err());
 
         let (mut rx, mut targeted) = subscribe(&rig.bus, "alice");
-        rig.trading.submit(order("C2", "AAPL", "2", 10.0, 100.0), "alice", true).await;
+        rig.trading.submit(order("C2", "AAPL", Side::Sell, 10.0, 100.0), "alice", true).await;
         let events = drain(&mut rx, &mut targeted);
         assert_eq!(json(&events)[0]["label"], json!(sent("SELL", 10, "AAPL", 100.0)));
         assert_eq!(rig.players.pending_added().len(), 1);
@@ -1405,14 +1450,14 @@ mod submit_tests {
     async fn a_sell_within_the_holdings_is_accepted() {
         let rig = new_rig();
         rig.players.clone().with_holding("AAPL", 10.0);
-        let events = submit(&rig, order("C1", "AAPL", "2", 4.0, 100.0)).await;
+        let events = submit(&rig, order("C1", "AAPL", Side::Sell, 4.0, 100.0)).await;
         assert_eq!(json(&events)[0]["label"], json!(sent("SELL", 4, "AAPL", 100.0)));
     }
 
     #[tokio::test]
     async fn an_unsupported_symbol_is_rejected_before_any_idempotency_claim() {
         let rig = new_rig();
-        let events = submit(&rig, order("C1", "TSLA", "1", 1.0, 1.0)).await;
+        let events = submit(&rig, order("C1", "TSLA", Side::Buy, 1.0, 1.0)).await;
         assert_eq!(json(&events), vec![rejection("C1", "Unsupported symbol 'TSLA'.")]);
         assert!(rig.store.record(&order_idempotency_key("alice", "C1")).is_none(), "no key claimed");
         assert!(rig.players.pending_added().is_empty());
@@ -1423,7 +1468,7 @@ mod submit_tests {
     async fn when_the_pending_order_cannot_be_recorded_the_order_is_rejected_and_stored() {
         let rig = new_rig();
         rig.players.clone().with_add_pending_ok(false);
-        let events = submit(&rig, order("C1", "AAPL", "1", 1.0, 1.0)).await;
+        let events = submit(&rig, order("C1", "AAPL", Side::Buy, 1.0, 1.0)).await;
         let expected = rejection("C1", "Unable to record pending order.");
         assert_eq!(json(&events), vec![expected.clone()]);
         assert!(rig.trading.idempotency_key_for_test("C1").is_none(), "not in the map");
@@ -1451,7 +1496,7 @@ mod submit_tests {
             HashSet::from(["AAPL".to_string()]),
         );
         let (mut rx, mut targeted) = subscribe(&bus, "alice");
-        trading.submit(order("C1", "AAPL", "1", 1.0, 1.0), "alice", false).await;
+        trading.submit(order("C1", "AAPL", Side::Buy, 1.0, 1.0), "alice", false).await;
         let events = json(&drain(&mut rx, &mut targeted));
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["label"], json!(sent("BUY", 1, "AAPL", 1.0)));
@@ -1474,7 +1519,7 @@ mod submit_tests {
     #[tokio::test]
     async fn cancel_removes_the_pending_order_announces_it_and_sends_a_cancel_request() {
         let rig = new_rig();
-        submit(&rig, order("C1", "MSFT", "1", 1.0, 1.0)).await;
+        submit(&rig, order("C1", "MSFT", Side::Buy, 1.0, 1.0)).await;
         assert!(rig.fix_rx.try_recv().is_ok());
         let events = cancel(&rig, "C1", Some("msft"), Some(0.0)).await;
         assert_eq!(json(&events).len(), 1);
@@ -1531,5 +1576,25 @@ mod submit_tests {
 
     fn trading_events(trading: &Arc<TestTrading>) -> &EventBus {
         trading.events()
+    }
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::Side;
+
+    #[test]
+    fn only_the_fix_values_are_sides() {
+        assert_eq!(Side::from_wire("1"), Some(Side::Buy));
+        assert_eq!(Side::from_wire("2"), Some(Side::Sell));
+        for bad in ["", "0", "3", "BUY", "sell", " 1", "1 ", "11"] {
+            assert_eq!(Side::from_wire(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fix_values_and_labels() {
+        assert_eq!((Side::Buy.as_fix(), Side::Buy.as_fix_str(), Side::Buy.label()), (1, "1", "BUY"));
+        assert_eq!((Side::Sell.as_fix(), Side::Sell.as_fix_str(), Side::Sell.label()), (2, "2", "SELL"));
     }
 }

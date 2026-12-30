@@ -1,4 +1,5 @@
 use crate::auth::{require_admin, TokenVerifier};
+use crate::trading::{NewOrder, Side};
 use crate::http::server::{Services, Metrics};
 use crate::dto::ws::{BrowserCommand, WsParams, WsEvent};
 use crate::state::BusEvent;
@@ -537,15 +538,8 @@ async fn handle_browser_message(
             target,
         } => {
             // Reject unknown sides before anything else: the BUY/SELL balance checks
-            // in `submit` only recognise "1" and "2", so any other value would skip both.
-            if !is_valid_order_side(&side) {
-                state
-                    .bus
-                    .publish(invalid_side_rejection(&clord_id, &side, username));
-                return;
-            }
-            // The only place a browser command becomes an order.
-            let order = crate::trading::NewOrder {
+            // in `submit` only know BUY and SELL.
+            let command = BrowserCommand::Order {
                 clord_id,
                 symbol,
                 qty,
@@ -554,7 +548,14 @@ async fn handle_browser_message(
                 sender,
                 target,
             };
-            state.trading.submit(order, username, is_admin).await;
+            match new_order(command, username) {
+                Ok(order) => {
+                    state.trading.submit(order, username, is_admin).await;
+                }
+                Err(rejection) => {
+                    state.bus.publish(rejection);
+                }
+            }
         }
 
         BrowserCommand::Cancel {
@@ -702,46 +703,87 @@ async fn handle_browser_message(
     }
 }
 
-/// FIX side: exactly "1" (buy) or "2" (sell). Anything else is not an order we can price-check.
-fn is_valid_order_side(side: &str) -> bool {
-    matches!(side, "1" | "2")
-}
+/// The only place a browser command becomes an order. A side other than the
+/// FIX values "1" (buy) or "2" (sell) yields the rejection event instead.
+fn new_order(cmd: BrowserCommand, username: &str) -> Result<NewOrder, WsEvent> {
+    let BrowserCommand::Order {
+        clord_id,
+        symbol,
+        qty,
+        price,
+        side,
+        sender,
+        target,
+    } = cmd
+    else {
+        unreachable!("only the Order arm converts to a NewOrder")
+    };
 
-fn invalid_side_rejection(clord_id: &str, side: &str, username: &str) -> WsEvent {
-    WsEvent::FixMessage {
-        label: format!("REJECTED ✕ [{}]", clord_id),
-        body: format!("Invalid side '{}'.", side),
-        tag: "err".into(),
-        recipient: Some(username.to_string()),
-    }
+    let side = match Side::from_wire(&side) {
+        Some(side) => side,
+        None => {
+            return Err(WsEvent::FixMessage {
+                label: format!("REJECTED ✕ [{}]", clord_id),
+                body: format!("Invalid side '{}'.", side),
+                tag: "err".into(),
+                recipient: Some(username.to_string()),
+            })
+        }
+    };
+
+    Ok(NewOrder {
+        clord_id,
+        symbol,
+        qty,
+        price,
+        side,
+        sender,
+        target,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn order_side_accepts_only_buy_and_sell() {
-        assert!(is_valid_order_side("1"));
-        assert!(is_valid_order_side("2"));
-        for bad in ["", "0", "3", "BUY", "sell", " 1", "1 ", "11"] {
-            assert!(!is_valid_order_side(bad), "{bad:?} must be rejected");
+    fn browser_order(side: &str) -> BrowserCommand {
+        BrowserCommand::Order {
+            clord_id: "C1".into(),
+            symbol: "AAPL".into(),
+            qty: 10.0,
+            price: 100.0,
+            side: side.into(),
+            sender: None,
+            target: None,
         }
     }
 
     #[test]
-    fn invalid_side_rejection_is_targeted_and_matches_rejection_shape() {
-        let event = invalid_side_rejection("C1", "3", "alice");
-        assert_eq!(
-            serde_json::to_value(&event).unwrap(),
-            serde_json::json!({
-                "type": "fix_message",
-                "label": "REJECTED ✕ [C1]",
-                "body": "Invalid side '3'.",
-                "tag": "err",
-                "recipient": "alice",
-            })
-        );
+    fn a_browser_order_becomes_a_new_order_with_a_typed_side() {
+        for (wire, side) in [("1", Side::Buy), ("2", Side::Sell)] {
+            let order = new_order(browser_order(wire), "alice").expect("valid side");
+            assert_eq!(order.side, side);
+            assert_eq!(order.clord_id, "C1");
+            assert_eq!(order.symbol, "AAPL");
+            assert_eq!((order.qty, order.price), (10.0, 100.0));
+        }
+    }
+
+    #[test]
+    fn any_side_but_one_or_two_is_the_invalid_side_rejection() {
+        for bad in ["", "0", "3", "BUY", "sell", " 1", "1 ", "11"] {
+            let event = new_order(browser_order(bad), "alice").expect_err("invalid side");
+            assert_eq!(
+                serde_json::to_value(&event).unwrap(),
+                serde_json::json!({
+                    "type": "fix_message",
+                    "label": "REJECTED ✕ [C1]",
+                    "body": format!("Invalid side '{bad}'."),
+                    "tag": "err",
+                    "recipient": "alice",
+                }),
+                "{bad:?}"
+            );
+        }
     }
 }
-
