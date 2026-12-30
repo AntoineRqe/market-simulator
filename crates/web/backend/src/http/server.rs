@@ -2,14 +2,14 @@ use crate::auth::{LocalJwtVerifier, Verifier};
 use crate::session::FIXSessionManager;
 use crate::trading::Trading;
 use crate::trading::idempotency::DbIdempotencyStore;
-use crate::login::api_login_handler;
+use crate::http::login::api_login_handler;
 use crate::metrics::{create_metrics_registry, metrics_handler};
 use crate::market_view::MarketView;
 use crate::market_view::order_book::{OrderBookState, stable_order_id_from_cl_ord_id};
 use crate::clients::player::PlayerClient;
 use crate::state::EventBus;
 use crate::dto::ws::TradeView;
-use crate::ws::ws_handler;
+use crate::http::ws::ws_handler;
 use axum::{
     Extension, Router,
     routing::{get, post},
@@ -267,7 +267,7 @@ async fn serve(
 
     let app = Router::new()
         .route("/api/login", post(api_login_handler))
-        .route("/api/trades", get(crate::login::api_trades_handler))
+        .route("/api/trades", get(crate::http::login::api_trades_handler))
         .route("/ws", get(ws_handler))
         .route("/metrics", get(metrics_handler))
         .layer(

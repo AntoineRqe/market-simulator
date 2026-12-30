@@ -1,5 +1,5 @@
 use crate::auth::admin_password;
-use crate::server::{Services, Metrics};
+use crate::http::server::{Services, Metrics};
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use players::generate_token;
 use serde::Deserialize;

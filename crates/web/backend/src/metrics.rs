@@ -1,4 +1,4 @@
-use crate::server::{Services, Metrics};
+use crate::http::server::{Services, Metrics};
 /// Prometheus metrics collection and export for the web server
 ///
 /// Provides:

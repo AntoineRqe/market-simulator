@@ -1,5 +1,5 @@
-use crate::auth::require_admin;
-use crate::server::{Services, Metrics};
+use crate::auth::{require_admin, TokenVerifier};
+use crate::http::server::{Services, Metrics};
 use crate::dto::ws::{BrowserCommand, WsParams, WsEvent};
 use crate::state::BusEvent;
 use axum::{
@@ -93,15 +93,16 @@ async fn handle_socket(
     token: String,
     _addr: SocketAddr,
 ) {
-    // Validate JWT token before proceeding
-    let claims = match players::validate_token(&token) {
-        Ok(claims) => {
+    // Validate the token before proceeding (local JWT today; the verifier is
+    // chosen at startup so an OIDC one can be added without touching this loop)
+    let principal = match state.verifier.verify(&token).await {
+        Ok(principal) => {
             // Verify that the token's username matches the query parameter username
-            if claims.username != username {
+            if principal.username != username {
                 tracing::warn!(
                     "[{}] Token/username mismatch: token claims '{}' but got query param '{}'",
                     market_name(),
-                    claims.username,
+                    principal.username,
                     username
                 );
                 // Send error message and disconnect
@@ -118,7 +119,7 @@ async fn handle_socket(
                     .await;
                 return;
             }
-            claims
+            principal
         }
         Err(e) => {
             tracing::warn!("[{}] Invalid JWT token: {}", market_name(), e);
@@ -143,7 +144,9 @@ async fn handle_socket(
     let mut rx = state.bus.subscribe();
     let mut targeted_rx = state.bus.subscribe_targeted(&username);
     let ws_metrics = state.bus.metrics();
-    let is_admin = claims.is_admin || username.eq_ignore_ascii_case("admin");
+    // Same rule as before the verifier boundary: the token says admin, or the
+    // (token-matched) username is `admin`, case-insensitively.
+    let is_admin = principal.is_admin;
 
     let current_visitors = state
         .active_visitors
