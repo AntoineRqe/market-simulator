@@ -1,3 +1,4 @@
+use crate::dto::ws::L3OrderView;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -32,15 +33,6 @@ pub struct L3Order {
     pub quantity: f64,
     pub cl_ord_id: Option<String>,
     pub time_priority: u64,
-}
-
-/// Serializable L3 order entry sent to the browser.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct L3OrderView {
-    pub order_id: String,
-    pub price: f64,
-    pub quantity: f64,
-    pub cl_ord_id: Option<String>,
 }
 
 /// Current state of the order book for a single symbol.

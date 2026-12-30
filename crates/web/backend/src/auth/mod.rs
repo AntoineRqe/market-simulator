@@ -90,7 +90,7 @@ pub fn require_admin(bus: &EventBus, username: &str, is_admin: bool) -> bool {
         return true;
     }
 
-    bus.publish(crate::state::WsEvent::FixMessage {
+    bus.publish(crate::dto::ws::WsEvent::FixMessage {
         label: "ADMIN ONLY".into(),
         body: "This action is reserved to the admin user.".into(),
         tag: "err".into(),

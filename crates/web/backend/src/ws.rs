@@ -3,7 +3,8 @@ use crate::trading::display::pretty_fix;
 use crate::trading::fix::{build_new_order_single, build_order_cancel_request};
 use crate::trading::{order_idempotency_key, order_request_hash};
 use crate::server::{AppState, Metrics};
-use crate::state::{BrowserCommand, BusEvent, WsEvent};
+use crate::dto::ws::{BrowserCommand, WsParams, WsEvent};
+use crate::state::BusEvent;
 use axum::{
     Extension,
     extract::{
@@ -15,7 +16,6 @@ use axum::{
 };
 use futures::{sink::SinkExt, stream::StreamExt};
 use players::players::PendingOrder;
-use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -53,11 +53,6 @@ fn is_expected_ws_disconnect(err_text: &str) -> bool {
         || text.contains("connection closed")
 }
 
-#[derive(Deserialize)]
-pub struct WsParams {
-    token: Option<String>,
-    username: Option<String>,
-}
 
 /// WebSocket handler for incoming browser connections. Authenticates the token, sets up the FIX session, and enters a loop to handle messages in both directions.
 /// Arguments:
@@ -411,8 +406,8 @@ async fn send_player_state(
             let event = WsEvent::PlayerState {
                 username: player_state.username,
                 tokens: player_state.tokens,
-                pending_orders: player_state.pending_orders,
-                holdings: player_state.holdings,
+                pending_orders: player_state.pending_orders.into_iter().map(Into::into).collect(),
+                holdings: player_state.holdings.into_iter().map(|(s, h)| (s, h.into())).collect(),
                 order_owners: player_state.order_owners,
                 is_admin,
                 visitor_count: state
@@ -518,7 +513,7 @@ async fn send_trades_snapshot(
 ) {
     let (trades, trades_count) = {
         let trades_queue = state.trades_queue.lock().unwrap();
-        let trades: Vec<crate::state::TradeView> = trades_queue.iter().cloned().collect();
+        let trades: Vec<crate::dto::ws::TradeView> = trades_queue.iter().cloned().collect();
         let count = trades.len();
         (trades, count)
     };

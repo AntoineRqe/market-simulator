@@ -20,7 +20,8 @@ use types::{ExecReportData, ExecutionReportMessage};
 use crate::order_book::OrderBookState;
 use crate::clients::player::PlayerClient;
 use crate::server::Metrics;
-use crate::state::{EventBus, TradeView, WsEvent};
+use crate::dto::ws::{TradeView, WsEvent};
+use crate::state::EventBus;
 use crate::trading::display::{classify_fix_msg, pretty_fix_for_display};
 use utils::market_name;
 

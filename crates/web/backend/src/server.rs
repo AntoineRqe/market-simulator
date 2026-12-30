@@ -4,7 +4,7 @@ use crate::metrics::{create_metrics_registry, metrics_handler};
 use crate::order_book::{OrderBookState, stable_order_id_from_cl_ord_id};
 use crate::clients::player::PlayerClient;
 use crate::state::EventBus;
-use crate::state::TradeView;
+use crate::dto::ws::TradeView;
 use crate::ws::ws_handler;
 use axum::{
     Extension, Router,

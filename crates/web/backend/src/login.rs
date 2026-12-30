@@ -169,7 +169,7 @@ pub async fn api_login_handler(
 
 pub async fn api_trades_handler(State(state): State<AppState>) -> impl IntoResponse {
     let trades_queue = state.trades_queue.lock().unwrap();
-    let trades: Vec<crate::state::TradeView> = trades_queue.iter().cloned().collect();
+    let trades: Vec<crate::dto::ws::TradeView> = trades_queue.iter().cloned().collect();
 
     Json(serde_json::json!({
         "success": true,
