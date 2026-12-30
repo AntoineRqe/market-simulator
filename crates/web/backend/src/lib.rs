@@ -4,8 +4,12 @@ pub mod dto;
 pub mod fix_session;
 pub mod gateway;
 pub mod login;
+pub mod market_view;
 pub mod metrics;
-pub mod order_book;
+/// Shim: `src/` names `backend::order_book::OrderBookState`.
+pub mod order_book {
+    pub use crate::market_view::order_book::*;
+}
 pub mod server;
 pub mod state;
 pub mod trading;

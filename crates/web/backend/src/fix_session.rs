@@ -5,7 +5,6 @@
 /// even when the browser is offline, and publishes them to the event bus for
 /// display when the browser reconnects.
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,56 +14,15 @@ use fix::engine::FixRawMsg;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use types::consts::RB_SIZE;
-use types::{ExecReportData, ExecutionReportMessage};
+use types::ExecutionReportMessage;
 
-use crate::order_book::OrderBookState;
+use crate::market_view::{MarketView, ORDERBOOK_FLUSH_INTERVAL_MS, OrderBookDebouncer, publish_dirty_order_books};
 use crate::clients::player::PlayerClient;
 use crate::server::Metrics;
 use crate::dto::ws::{TradeView, WsEvent};
 use crate::state::EventBus;
 use crate::trading::display::{classify_fix_msg, pretty_fix_for_display};
 use utils::market_name;
-
-/// Coalesces OrderBook snapshot publishes by symbol.
-/// Under load we only publish the latest snapshot per dirty symbol on a fixed cadence.
-const ORDERBOOK_FLUSH_INTERVAL_MS: u64 = 50;
-
-#[derive(Default)]
-struct OrderBookDebouncer {
-    /// Symbols with dirty (changed) order books
-    dirty_symbols: std::collections::HashSet<String>,
-}
-
-impl OrderBookDebouncer {
-    fn mark_dirty(&mut self, symbol: &str) {
-        self.dirty_symbols.insert(symbol.to_string());
-    }
-
-    fn take_dirty_symbols(&mut self) -> Vec<String> {
-        self.dirty_symbols.drain().collect()
-    }
-}
-
-fn publish_dirty_order_books(
-    debouncer: &mut OrderBookDebouncer,
-    order_book: &Arc<Mutex<OrderBookState>>,
-    bus: &EventBus,
-) {
-    for symbol in debouncer.take_dirty_symbols() {
-        let book = order_book.lock().unwrap();
-        if let Some(symbol_book) = book.get(&symbol) {
-            bus.publish(WsEvent::OrderBook {
-                symbol: symbol.clone(),
-                bids: symbol_book.l3_bids_sorted(),
-                asks: symbol_book.l3_asks_sorted(),
-                timestamp_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
-            });
-        }
-    }
-}
 
 // ── Session ───────────────────────────────────────────────────────────────────
 
@@ -111,8 +69,7 @@ impl FIXSessionManager {
         idempotency_keys: Arc<Mutex<HashMap<String, String>>>,
         bus: &EventBus,
         metrics: Arc<Metrics>,
-        order_book: Arc<Mutex<OrderBookState>>,
-        trades_queue: Arc<Mutex<VecDeque<TradeView>>>,
+        market_view: Arc<MarketView>,
     ) -> mpsc::Sender<ExecutionReportMessage<RB_SIZE>> {
         let mut sessions = self.inner.lock().unwrap();
         // Cache sessions by both username and market to prevent cross-market session reuse
@@ -138,8 +95,7 @@ impl FIXSessionManager {
             let bus = bus.clone();
             let sessions_ref = Arc::clone(&self.inner);
             let metrics = Arc::clone(&metrics);
-            let order_book = order_book.clone();
-            let trades_queue = trades_queue.clone();
+            let market_view = market_view.clone();
             let market_db_pool = market_db_pool.clone();
             let idempotency_keys = Arc::clone(&idempotency_keys);
             let session_key = session_key.clone();
@@ -223,7 +179,7 @@ impl FIXSessionManager {
                                 }
 
                                 // Update backend order book from per-message parsed exec_data.
-                                update_backend_order_book_from_exec_report(exec_data, &order_book);
+                                market_view.update_from_exec_report(exec_data);
 
                                 // Mark symbol dirty; snapshots are coalesced and flushed on tick.
                                 debouncer.mark_dirty(&exec_data.symbol);
@@ -265,13 +221,7 @@ impl FIXSessionManager {
                                         quantity: trade_qty,
                                         cl_ord_id: exec_data.cl_ord_id.clone(),
                                     };
-                                    {
-                                        let mut queue = trades_queue.lock().unwrap();
-                                        queue.push_back(trade_view.clone());
-                                        while queue.len() > 200 {
-                                            queue.pop_front();
-                                        }
-                                    }
+                                    market_view.record_trade(trade_view.clone());
                                     bus.publish(WsEvent::Trades {
                                         trades: vec![trade_view],
                                     });
@@ -289,13 +239,13 @@ impl FIXSessionManager {
                             }
                         },
                         _ = order_book_flush_tick.tick() => {
-                            publish_dirty_order_books(&mut debouncer, &order_book, &bus);
+                            publish_dirty_order_books(&mut debouncer, &market_view, &bus);
                         }
                     }
                 }
 
                 // Flush any pending snapshots before exiting the session reader.
-                publish_dirty_order_books(&mut debouncer, &order_book, &bus);
+                publish_dirty_order_books(&mut debouncer, &market_view, &bus);
 
                 sessions_ref.lock().unwrap().remove(&session_key);
                 tracing::debug!(
@@ -328,8 +278,7 @@ impl FIXSessionManager {
         idempotency_keys: Arc<Mutex<HashMap<String, String>>>,
         bus: &EventBus,
         metrics: Arc<Metrics>,
-        order_book: Arc<Mutex<OrderBookState>>,
-        trades_queue: Arc<Mutex<VecDeque<TradeView>>>,
+        market_view: Arc<MarketView>,
     ) -> Result<(), String> {
         if bytes.len() > RB_SIZE {
             return Err(format!(
@@ -346,8 +295,7 @@ impl FIXSessionManager {
             idempotency_keys,
             bus,
             metrics,
-            order_book,
-            trades_queue,
+            market_view,
         );
 
         let mut pending = FixRawMsg::<RB_SIZE>::new(bytes, Some(response_tx));
@@ -382,94 +330,4 @@ impl FIXSessionManager {
 
 fn is_terminal_ord_status(ord_status: u8) -> bool {
     matches!(ord_status, 2 | 3 | 4 | 8)
-}
-
-/// Update backend order book based on ExecutionReport status.
-fn update_backend_order_book_from_exec_report(
-    exec: &ExecReportData,
-    order_book: &Arc<Mutex<OrderBookState>>,
-) {
-    tracing::debug!(
-        "[ORDER BOOK UPDATE] symbol={}, order_id={}, cl_ord_id={}, ord_status={}, side={}, price={}, qty={}",
-        exec.symbol,
-        exec.order_id,
-        exec.cl_ord_id,
-        exec.ord_status,
-        exec.side,
-        exec.price,
-        exec.qty
-    );
-
-    let mut book = order_book.lock().unwrap();
-    let symbol_book = book.get_or_create(&exec.symbol);
-
-    match exec.ord_status {
-        0 => {
-            // New: add or update order
-            tracing::debug!(
-                "[ORDER BOOK UPDATE] Adding new order: order_id={}, cl_ord_id={}",
-                exec.order_id,
-                exec.cl_ord_id
-            );
-            symbol_book.add_or_update_order(
-                exec.order_id,
-                exec.side,
-                exec.price,
-                exec.qty,
-                Some(exec.cl_ord_id.clone()),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
-            );
-        }
-        1 => {
-            // PartialFill: update qty to leaves_qty
-            tracing::debug!(
-                "[ORDER BOOK UPDATE] Partial fill: order_id={}, new_qty={}",
-                exec.order_id,
-                exec.leaves_qty
-            );
-            symbol_book.modify_order(
-                exec.order_id,
-                exec.price,
-                exec.leaves_qty,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
-            );
-        }
-        2 | 3 | 4 | 8 => {
-            // Filled (2), DoneForDay (3), Canceled (4): remove from order book
-            tracing::debug!(
-                "[ORDER BOOK UPDATE] Deleting order: order_id={}, status={}",
-                exec.order_id,
-                exec.ord_status
-            );
-            symbol_book.delete_order(
-                exec.order_id,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
-            );
-        }
-        _ => {} // Unknown status, ignore
-    }
-
-    // For taker-side fills, also consume liquidity from the passive side at LastPx/LastQty.
-    // This keeps the displayed L3/L2 book quantities in sync with executed trades.
-    let trade_qty = (exec.qty - exec.leaves_qty).max(0.0);
-    if exec.is_aggressor && matches!(exec.ord_status, 1 | 2) && trade_qty.is_finite() && trade_qty > 0.0
-    {
-        symbol_book.apply_trade(
-            exec.side,
-            trade_qty,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-        );
-    }
 }

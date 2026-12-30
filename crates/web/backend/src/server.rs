@@ -1,7 +1,8 @@
 use crate::fix_session::FIXSessionManager;
 use crate::login::api_login_handler;
 use crate::metrics::{create_metrics_registry, metrics_handler};
-use crate::order_book::{OrderBookState, stable_order_id_from_cl_ord_id};
+use crate::market_view::MarketView;
+use crate::market_view::order_book::{OrderBookState, stable_order_id_from_cl_ord_id};
 use crate::clients::player::PlayerClient;
 use crate::state::EventBus;
 use crate::dto::ws::TradeView;
@@ -13,7 +14,7 @@ use axum::{
 use db;
 use fix::engine::FixRawMsg;
 use sqlx::PgPool;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -46,16 +47,14 @@ pub struct AppState {
     pub grpc_addr: String,
     /// gRPC client for the player service (running on separate port, e.g. 50052).
     pub player_client: Arc<tokio::sync::Mutex<PlayerClient>>,
-    /// Current order book state for all symbols.
-    pub order_book: Arc<Mutex<OrderBookState>>,
+    /// The market's view: order book built from execution reports and the trade tape.
+    pub market_view: Arc<MarketView>,
     /// Number of currently connected browser websocket sessions.
     pub active_visitors: Arc<AtomicUsize>,
     /// Total number of websocket sessions ever opened (all-time).
     pub total_visitors: Arc<AtomicUsize>,
     /// Persistent FIX TCP session registry (one connection per player).
     pub fix_session_manager: FIXSessionManager,
-    /// Recent trades for price chart initialization.
-    pub trades_queue: Arc<Mutex<VecDeque<TradeView>>>,
     /// Shared market database pool used for idempotency and web reads.
     pub market_db_pool: PgPool,
     /// Uppercased symbols supported by this market.
@@ -73,7 +72,7 @@ pub struct AppState {
 /// - `port`: The port to listen on
 /// - `database_url`: Postgres connection URL for player state persistence
 /// - `shutdown`: An atomic flag that can be set to request server shutdown from another thread
-/// - `order_book`: Shared order book state populated at startup and updated by execution/report processing.
+/// - `order_book`: Shared order book state, adopted by the market view and populated at startup and by execution reports.
 pub fn run_web_server(
     bus: EventBus,
     fix_tx: Arc<crossbeam_channel::Sender<FixRawMsg<RB_SIZE>>>,
@@ -160,7 +159,7 @@ async fn serve(
     );
 
     // Load trades for price chart initialization
-    let trades_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let market_view = Arc::new(MarketView::from_shared_order_book(order_book));
     let market_db_pool = db::connect(&market_database_url).await.map_err(|e| {
         let detail = format_error_chain(&e);
         Box::new(std::io::Error::other(format!(
@@ -170,20 +169,24 @@ async fn serve(
     })?;
     match db::collect_last_n_trade_snapshots(&market_db_pool, 10).await {
         Ok(trades) => {
-            let mut queue = trades_queue.lock().unwrap();
+            let queue_len = {
+            let mut loaded = 0usize;
             for trade in trades {
-                queue.push_back(TradeView {
+                market_view.record_trade(TradeView {
                     id: trade.trade.id,
                     symbol: trade.symbol,
                     price: trade.trade.price.to_f64(),
                     quantity: trade.trade.quantity.to_f64(),
                     cl_ord_id: trade.trade.cl_ord_id.to_string(),
                 });
+                loaded += 1;
             }
+            loaded
+            };
             tracing::info!(
                 "[{}] Loaded {} trades from database for price chart",
                 market_name(),
-                queue.len()
+                queue_len
             );
         }
         Err(e) => {
@@ -199,11 +202,10 @@ async fn serve(
         bus,
         grpc_addr,
         player_client: player_client,
-        order_book,
+        market_view: market_view.clone(),
         active_visitors: Arc::new(AtomicUsize::new(0)),
         total_visitors: Arc::new(AtomicUsize::new(0)),
         fix_session_manager: FIXSessionManager::new(fix_tx),
-        trades_queue,
         market_db_pool,
         supported_symbols: supported_symbols.into_iter().collect(),
         idempotency_keys: Arc::new(Mutex::new(HashMap::new())),
@@ -222,9 +224,9 @@ async fn serve(
     // Load initial pending orders from gRPC at startup
     {
         let grpc_addr_clone = state.grpc_addr.clone();
-        let order_book_clone = Arc::clone(&state.order_book);
+        let market_view = Arc::clone(&state.market_view);
 
-        match load_initial_order_book(&grpc_addr_clone, order_book_clone).await {
+        match load_initial_order_book(&grpc_addr_clone, market_view).await {
             Ok(count) => {
                 tracing::info!(
                     "[{}] Loaded {} pending orders from gRPC at startup",
@@ -308,7 +310,7 @@ async fn shutdown_signal(shutdown: Arc<AtomicBool>) {
 /// Populates the order book state with all pending orders.
 async fn load_initial_order_book(
     grpc_addr: &str,
-    order_book: Arc<Mutex<OrderBookState>>,
+    market_view: Arc<MarketView>,
 ) -> Result<usize, String> {
     use grpc::proto::DumpOrderBookRequest;
     use grpc::proto::market_control_client::MarketControlClient;
@@ -345,58 +347,58 @@ async fn load_initial_order_book(
         ));
     }
 
-    let mut book_state = order_book.lock().unwrap();
-    let mut count = 0u64;
-    let timestamp_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let count = market_view.with_order_book(|book_state| {
+        let mut count = 0u64;
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
 
-    // Each order from the dump is added to the order book state.
-    for pending_order in dump_response.orders {
-        let symbol = pending_order.symbol.clone();
-        let book = book_state.get_or_create(&symbol);
+        // Each order from the dump is added to the order book state.
+        for pending_order in dump_response.orders {
+            let symbol = pending_order.symbol.clone();
+            let book = book_state.get_or_create(&symbol);
 
-        let side = match pending_order.side.to_ascii_lowercase().as_str() {
-            "1" | "buy" => 1,
-            "2" | "sell" => 2,
-            other => {
-                tracing::warn!(
-                    "[{}] Ignoring pending order with unknown side '{}' for symbol {}",
-                    market_name(),
-                    other,
-                    symbol
-                );
-                continue;
-            }
-        };
+            let side = match pending_order.side.to_ascii_lowercase().as_str() {
+                "1" | "buy" => 1,
+                "2" | "sell" => 2,
+                other => {
+                    tracing::warn!(
+                        "[{}] Ignoring pending order with unknown side '{}' for symbol {}",
+                        market_name(),
+                        other,
+                        symbol
+                    );
+                    continue;
+                }
+            };
 
-        // Use the same 20-byte stable hash as market-feed Add/Delete events,
-        // so follow-up delete updates match this bootstrapped entry exactly.
-        let order_id = stable_order_id_from_cl_ord_id(&pending_order.cl_ord_id);
+            // Use the same 20-byte stable hash as market-feed Add/Delete events,
+            // so follow-up delete updates match this bootstrapped entry exactly.
+            let order_id = stable_order_id_from_cl_ord_id(&pending_order.cl_ord_id);
 
-        tracing::trace!(
-            "[{}] Loading order: {} {} @ {} x {}",
-            market_name(),
-            symbol,
-            if side == 1 { "BID" } else { "ASK" },
-            pending_order.price,
-            pending_order.quantity
-        );
+            tracing::trace!(
+                "[{}] Loading order: {} {} @ {} x {}",
+                market_name(),
+                symbol,
+                if side == 1 { "BID" } else { "ASK" },
+                pending_order.price,
+                pending_order.quantity
+            );
 
-        book.add_or_update_order(
-            order_id,
-            side,
-            pending_order.price,
-            pending_order.quantity,
-            Some(pending_order.cl_ord_id.clone()),
-            timestamp_ms,
-        );
+            book.add_or_update_order(
+                order_id,
+                side,
+                pending_order.price,
+                pending_order.quantity,
+                Some(pending_order.cl_ord_id.clone()),
+                timestamp_ms,
+            );
 
-        count += 1;
-    }
-
-    drop(book_state);
+            count += 1;
+        }
+        count
+    });
 
     tracing::info!(
         "[{}] Successfully loaded {} pending orders into order book state",

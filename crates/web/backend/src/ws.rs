@@ -456,50 +456,9 @@ async fn send_order_book_snapshots(
     sender: &mut futures::stream::SplitSink<WebSocket, Message>,
     state: &AppState,
 ) {
-    // Clone the books data so we don't hold the lock
-    let (books, total_bid_levels, total_ask_levels) = {
-        let ob = state.order_book.lock().unwrap();
-        let total_bid_levels: usize = ob.books.values().map(|book| book.bids.len()).sum();
-        let total_ask_levels: usize = ob.books.values().map(|book| book.asks.len()).sum();
+    let events = state.market_view.snapshot_events();
 
-        tracing::info!(
-            "[{}] Order book summary before WS snapshot: symbols={}, bid_levels={}, ask_levels={}",
-            market_name(),
-            ob.books.len(),
-            total_bid_levels,
-            total_ask_levels
-        );
-
-        (ob.books.clone(), total_bid_levels, total_ask_levels)
-    };
-
-    if books.is_empty() {
-        tracing::warn!(
-            "[{}] Order book is empty at client connection",
-            market_name()
-        );
-    } else if total_bid_levels == 0 && total_ask_levels == 0 {
-        tracing::warn!(
-            "[{}] Order book has symbols but no price levels at client connection",
-            market_name()
-        );
-    }
-
-    for (symbol, book) in books {
-        tracing::debug!(
-            "[{}] Sending {} bids and {} asks for {}",
-            market_name(),
-            book.bids.len(),
-            book.asks.len(),
-            symbol
-        );
-        let event = WsEvent::OrderBook {
-            symbol,
-            bids: book.l3_bids_sorted(),
-            asks: book.l3_asks_sorted(),
-            timestamp_ms: book.last_update_ms,
-        };
-
+    for event in events {
         // Send the full order book state for this symbol.
         let json = serde_json::to_string(&event).unwrap();
         let _ = send_text_message(sender, json.into(), state.bus.metrics()).await;
@@ -512,8 +471,7 @@ async fn send_trades_snapshot(
     state: &AppState,
 ) {
     let (trades, trades_count) = {
-        let trades_queue = state.trades_queue.lock().unwrap();
-        let trades: Vec<crate::dto::ws::TradeView> = trades_queue.iter().cloned().collect();
+        let trades: Vec<crate::dto::ws::TradeView> = state.market_view.trades_snapshot();
         let count = trades.len();
         (trades, count)
     };
@@ -941,8 +899,7 @@ async fn handle_browser_message(
                     state.idempotency_keys.clone(),
                     &state.bus,
                     Arc::clone(metrics),
-                    state.order_book.clone(),
-                    state.trades_queue.clone(),
+                    state.market_view.clone(),
                 )
                 .await
             {
@@ -1048,8 +1005,7 @@ async fn handle_browser_message(
                     state.idempotency_keys.clone(),
                     &state.bus,
                     Arc::clone(metrics),
-                    state.order_book.clone(),
-                    state.trades_queue.clone(),
+                    state.market_view.clone(),
                 )
                 .await
             {
@@ -1105,13 +1061,8 @@ async fn handle_browser_message(
                         let (tag, label, body, recipient) = if r.success {
                             let (players_touched, orders_removed) =
                                 state.player_client.lock().await.reset_market_state().await;
-                            let cleared_symbols = {
-                                let mut order_book = state.order_book.lock().unwrap();
-                                let symbols: Vec<String> =
-                                    order_book.books.keys().cloned().collect();
-                                order_book.books.clear();
-                                symbols
-                            };
+                            let cleared_symbols = state.market_view.clear();
+
 
                             let timestamp_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
