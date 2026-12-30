@@ -303,9 +303,26 @@ When reporting a problem, include:
 
 ## Roadmap
 
+Design papers for the web items are in [`papers/`](papers/).
+
+### Done
+
+- Cancel orders in the order book and matching engine.
+- Multiple symbols per market: one order book engine and queue per symbol in `stocks`.
+- Order side validation in the web backend (only Buy `1` and Sell `2` are accepted).
+
+### Next: web backend
+
+- Restructure `crates/web/backend` into feature modules with a service layer and typed DTOs: [backend-feature-modules-design.md](papers/backend-feature-modules-design.md).
+- OIDC login with browser redirect and PKCE, using a lightweight identity provider (Rauthy as the reference), a TLS hybrid post-quantum key exchange, and ML-DSA token signatures when the library and the IdP support them: [oidc-login-design.md](papers/oidc-login-design.md). Depends on the restructure (auth seam).
+
+### Trading engine
+
+- Add the Replace command (FIX `35=G`) and the Stop and StopLimit order types to the order book and matching engine.
+- Improve recovery workflows with snapshots + incremental logs.
+
+### Infrastructure and tooling
+
 - Create a private network so anyone can receive multicast market data updates and connect to the FIX port without exposing the server to the internet.
 - Implement the replayer based on log files to allow for backtesting and analysis of market data.
-- Add more command [Cancel, Replace] and order types [Stop, StopLimit] to the order book and matching engine.
-- Add more instruments and support for multiple symbols in the order book and matching engine.
-- Improve recovery workflows with snapshots + incremental logs.
 - Expand market data tooling and multicast consumers.
