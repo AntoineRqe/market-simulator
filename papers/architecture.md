@@ -253,3 +253,17 @@ web/backend --> order events --> order-book --> execution-report --> web/backend
 
 web/backend --> FIX routing --> protocol/FIX
 ```
+
+Inside `crates/web/backend` the code is split by feature (see [backend-feature-modules-design.md](backend-feature-modules-design.md)):
+
+```text
+http/server.rs    run_web_server, Services (deps shared by the handlers), router
+http/ws.rs        browser socket loop; BrowserCommand dispatch; the only place a
+                  browser command becomes a trading::NewOrder
+http/login.rs     /api/login, /api/trades          http/gateway.rs   login gateway
+trading           Trading: submit / cancel / on_execution, idempotency bookkeeping
+market_view       MarketView: order book view + trade tape, published every 50 ms
+session           one FIX session per user; reads engine reports into Trading
+auth              TokenVerifier seam (local JWT today)   clients   PlayerService port
+dto               wire types (ws.rs, rest.rs)           state.rs  EventBus
+```

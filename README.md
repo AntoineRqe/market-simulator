@@ -182,6 +182,23 @@ Technical choices and discussion about the architecture and design of the simula
 | `web` | Web interface layer (WebSocket/API) for interacting with the simulator. | [Web Client](crates/web/README.md) |
 | `db` | PostgreSQL persistence for order events/results, trades, and pending orders. | [Database](crates/db/README.md) |
 
+### Web backend layout (`crates/web/backend/src`)
+
+The backend is organised by feature; see [backend-feature-modules-design.md](papers/backend-feature-modules-design.md) for the rules.
+
+| Module | What lives there |
+|---|---|
+| `http/` | `server.rs` (startup, `Services`, router), `ws.rs` (browser socket loop and command dispatch), `login.rs` (`/api/login`, `/api/trades`), `gateway.rs` (login gateway) |
+| `trading/` | `Trading` (submit, cancel, execution handling), FIX message builders (`fix.rs`), display helpers (`display.rs`), the idempotency store port (`idempotency.rs`) |
+| `market_view/` | `MarketView` (order book view and trade tape) and the order book types it owns |
+| `auth/` | `Principal`, `TokenVerifier`, the local JWT verifier, market/admin helpers |
+| `clients/` | `PlayerService` port and its gRPC client |
+| `session/` | FIX session manager: one session per user, the engine reader task |
+| `dto/` | Wire types: `ws.rs` (WebSocket events and commands), `rest.rs` (login, trades, gateway bodies) |
+| `state.rs`, `metrics.rs` | `EventBus`; Prometheus metrics |
+
+`lib.rs` re-exports `run_web_server`, `run_login_gateway`, `MarketInfo` and `EventBus`, and keeps `backend::order_book::OrderBookState` and `backend::server::Metrics` resolving for the root crate.
+
 ## Technical stack
 
 | Component | Technical stack |
