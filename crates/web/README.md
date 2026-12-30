@@ -363,7 +363,8 @@ Privilege Checks:
 
 4. Main select! loop:
    ├─ rx.recv() - Events from market/FIX engine
-   │  └─ Filter by recipient (only send to intended player)
+   │  └─ Targeted events arrive on the user's own channel; the envelope's
+   │     recipient is checked again here (only send to the intended player)
    │  └─ Special handling for "feed" events (resync player state)
    │
    └─ receiver.next() - Messages from browser
@@ -503,8 +504,11 @@ pub struct AppState {
 ### Event Bus
 Tokio broadcast channel for real-time updates:
 - Pub/sub pattern
-- All WebSocket connections subscribe
-- Events filtered per recipient (optional)
+- Every WebSocket connection subscribes to the broadcast channel and to its own
+  per-user channel
+- `EventBus::publish(event)` sends to everyone; `EventBus::publish_to(username, event)`
+  sends to that user's channel only. The recipient is carried on the bus envelope
+  (`BusEvent.recipient`), never in the `WsEvent` JSON
 - Late subscribers get backlog (default 128 events)
 
 ### Visitor Analytics
@@ -637,9 +641,11 @@ Main event loop runs with `tokio::select!` (concurrent):
 ├─────────────────────────────────────────────────┤
 │ FIX Engine publishes event                      │
 │     ↓                                            │
-│ Event bus broadcasts to all subscribers         │
+│ Event bus: publish() to all, publish_to(user)   │
+│ to that user's channel only                     │
 │     ↓                                            │
-│ Filter by recipient (skip if targeted elsewhere)│
+│ Socket loop drops events whose envelope         │
+│ recipient is another user                       │
 │     ↓                                            │
 │ Serialize to JSON                               │
 │     ↓                                            │
